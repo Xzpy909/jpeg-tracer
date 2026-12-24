@@ -10,6 +10,7 @@ pub enum Restart {
     Damaged,
 }
 
+#[derive(Clone, Copy)]
 pub struct BitReader<'a> {
     data: &'a [u8],
     /// Next byte to load. Once `ended` is set, this is the marker's position.
@@ -51,11 +52,34 @@ impl<'a> BitReader<'a> {
         self.corrupt = true;
     }
 
+    #[inline]
     fn refill(&mut self) {
-        while self.count <= 56 && !self.ended {
+        if self.ended || self.count > 56 {
+            return;
+        }
+        // Eight bytes at once, unless one of them is FF.
+        if let Some(bytes) = self.data[self.pos..].first_chunk() {
+            const LOWEST: u64 = u64::MAX / 255;
+            let next = u64::from_be_bytes(*bytes);
+            if (!next).wrapping_sub(LOWEST) & next & (LOWEST << 7) == 0 {
+                let taken = (63 - self.count) / 8;
+                self.acc |= next >> self.count;
+                self.pos += taken as usize;
+                self.count += taken * 8;
+                self.acc &= u64::MAX << (64 - self.count);
+                return;
+            }
+        }
+        // Passed by value, so that the reader can stay in registers.
+        *self = self.refill_bytewise();
+    }
+
+    #[cold]
+    fn refill_bytewise(mut self) -> Self {
+        while self.count <= 56 {
             let Some(&byte) = self.data.get(self.pos) else {
                 self.ended = true;
-                return;
+                break;
             };
             let mut next = self.pos + 1;
             if byte == 0xFF {
@@ -65,13 +89,22 @@ impl<'a> BitReader<'a> {
                 }
                 if self.data.get(next) != Some(&0) {
                     self.ended = true;
-                    return;
+                    break;
                 }
                 next += 1;
             }
             self.pos = next;
             self.acc |= u64::from(byte) << (56 - self.count);
             self.count += 8;
+        }
+        self
+    }
+
+    /// Loads bits so that at least 32 can be taken, unless the data ends.
+    #[inline]
+    pub fn prepare(&mut self) {
+        if self.count < 32 {
+            self.refill();
         }
     }
 
@@ -82,10 +115,16 @@ impl<'a> BitReader<'a> {
         if self.count < n {
             self.refill();
         }
+        self.prepared(n)
+    }
+
+    /// Like [`BitReader::peek`], right after [`BitReader::prepare`].
+    #[inline]
+    pub fn prepared(&self, n: u32) -> u32 {
         (self.acc >> (64 - n)) as u32
     }
 
-    /// Takes `n` bits (0 to 16) that were peeked at before.
+    /// Takes `n` bits (0 to 32) that were peeked at before.
     #[inline]
     pub fn consume(&mut self, n: u32) {
         if n > self.count {
@@ -116,12 +155,7 @@ impl<'a> BitReader<'a> {
         if n == 0 {
             return 0;
         }
-        let value = self.read(n) as i32;
-        if value < 1 << (n - 1) {
-            value - (1 << n) + 1
-        } else {
-            value
-        }
+        extend(self.read(n), n)
     }
 
     /// Moves past restart marker number `expected` (0 to 7).
@@ -181,10 +215,29 @@ impl<'a> BitReader<'a> {
     }
 }
 
+/// Turns the `n` bits (1 to 16) after a symbol into a signed value (EXTEND in
+/// T.81, F.2.2.1).
+#[inline]
+pub fn extend(bits: u32, n: u32) -> i32 {
+    let value = bits as i32;
+    if value < 1 << (n - 1) {
+        value - (1 << n) + 1
+    } else {
+        value
+    }
+}
+
 /// Finds the next marker at or after `pos`: where its last FF byte is, and its
 /// code. Stuffed zeros and fill bytes are passed over.
 pub fn find_marker(data: &[u8], mut pos: usize) -> Option<(usize, u8)> {
     while pos + 1 < data.len() {
+        // Most bytes are not FF, so look at many of them at once.
+        if let Some(bytes) = data.get(pos..pos + 32) {
+            if bytes.iter().fold(true, |none, &byte| none & (byte != 0xFF)) {
+                pos += 32;
+                continue;
+            }
+        }
         if data[pos] == 0xFF && data[pos + 1] != 0 && data[pos + 1] != 0xFF {
             return Some((pos, data[pos + 1]));
         }

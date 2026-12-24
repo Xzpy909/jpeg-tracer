@@ -12,17 +12,25 @@ pub enum ColorModel {
     Ycck,
 }
 
-#[inline]
+#[inline(always)]
 fn ycc_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
-    const HALF: i32 = 1 << 15;
-    let y = i32::from(y);
-    let cb = i32::from(cb) - 128;
-    let cr = i32::from(cr) - 128;
-    // 1.402, 0.34414, 0.71414 and 1.772, times 65536.
-    let r = y + ((91881 * cr + HALF) >> 16);
-    let g = y + ((-22554 * cb - 46802 * cr + HALF) >> 16);
-    let b = y + ((116130 * cb + HALF) >> 16);
-    [r, g, b].map(|v| v.clamp(0, 255) as u8)
+    // `value * factor / 65536` rounded to nearest, for a factor that fits in 16
+    // bits. One bit is kept for the rounding.
+    let scale = |value: i16, factor: i16| {
+        let doubled = (i32::from(2 * value) * i32::from(factor)) >> 16;
+        (doubled as i16 + 1) >> 1
+    };
+    let clamp = |value: i16| value.clamp(0, 255) as u8;
+    let y = i16::from(y);
+    let cb = i16::from(cb) - 128;
+    let cr = i16::from(cr) - 128;
+    // 1.402, 0.34414, 0.71414 and 1.772, times 65536, are 91881, 22554, 46802
+    // and 116130. Whole parts are split off where they are too large.
+    let r = y + cr + scale(cr, (91881 - 65536) as i16);
+    let g = i32::from(cb) * -22554 + i32::from(cr) * (65536 - 46802) + (1 << 15);
+    let g = y - cr + (g >> 16) as i16;
+    let b = y + 2 * cb + scale(cb, (116130 - 2 * 65536) as i16);
+    [clamp(r), clamp(g), clamp(b)]
 }
 
 /// RGB to YCbCr with all three centered on zero, not rounded.
@@ -33,56 +41,148 @@ pub fn rgb_to_ycc([r, g, b]: [u8; 3]) -> [f32; 3] {
     [y - 128.0, (b - y) / 1.772, (r - y) / 1.402]
 }
 
-/// Like [`convert_row`], for samples on a scale of 0 to 255 that are neither
-/// rounded nor clamped.
-pub fn convert_row_f32(model: ColorModel, rows: &[Vec<f32>], out: &mut [f32]) {
-    for (i, row) in rows.iter().enumerate() {
-        for (out, &sample) in out.chunks_exact_mut(rows.len()).zip(row) {
-            out[i] = sample;
-        }
-    }
-    if matches!(model, ColorModel::YCbCr | ColorModel::Ycck) {
-        for pixel in out.chunks_exact_mut(rows.len()) {
-            let (y, cb, cr) = (pixel[0], pixel[1] - 128.0, pixel[2] - 128.0);
-            // The reverse of `rgb_to_ycc`.
-            let r = y + 1.402 * cr;
-            let b = y + 1.772 * cb;
-            let g = (y - 0.299 * r - 0.114 * b) / 0.587;
-            pixel[..3].copy_from_slice(&[r, g, b]);
-        }
-    }
-    if model == ColorModel::Ycck {
-        for pixel in out.chunks_exact_mut(4) {
-            for value in &mut pixel[..3] {
-                *value = 255.0 - *value;
-            }
+/// Number of pixels that are converted side by side.
+const BATCH: usize = 16;
+
+/// Calls `f` for every batch of pixels, with the position of the first one and
+/// where to put them. `N` is the number of values in a batch. If the last one
+/// is cut off, it goes to a buffer first.
+#[inline(always)]
+fn in_batches<T: Copy + Default, const N: usize>(
+    out: &mut [T],
+    mut f: impl FnMut(usize, &mut [T; N]),
+) {
+    for (i, out) in out.chunks_mut(N).enumerate() {
+        if let Some(out) = out.first_chunk_mut() {
+            f(i * BATCH, out);
+        } else {
+            let mut buffer = [T::default(); N];
+            f(i * BATCH, &mut buffer);
+            out.copy_from_slice(&buffer[..out.len()]);
         }
     }
 }
 
-/// Combines one row of each component into interleaved pixels.
-pub fn convert_row(model: ColorModel, rows: &[Vec<u8>], out: &mut [u8]) {
+/// The samples of a row from `start` on. Past its end, `fill`.
+#[inline(always)]
+fn batch<T: Copy>(row: &[T], start: usize, fill: T) -> [T; BATCH] {
+    match row[start..].first_chunk() {
+        Some(samples) => *samples,
+        None => {
+            let mut samples = [fill; BATCH];
+            samples[..row.len() - start].copy_from_slice(&row[start..]);
+            samples
+        }
+    }
+}
+
+/// Red, green and blue of a batch of pixels, neither rounded nor clamped. The
+/// reverse of `rgb_to_ycc`, with samples on a scale of 0 to 255.
+#[inline(always)]
+fn batch_to_rgb_f32(y: &[f32; BATCH], cb: &[f32; BATCH], cr: &[f32; BATCH]) -> [[f32; BATCH]; 3] {
+    let mut out = [[0.0; BATCH]; 3];
+    for i in 0..BATCH {
+        let (y, cb, cr) = (y[i], cb[i] - 128.0, cr[i] - 128.0);
+        let r = y + 1.402 * cr;
+        let b = y + 1.772 * cb;
+        out[0][i] = r;
+        out[1][i] = (y - 0.299 * r - 0.114 * b) / 0.587;
+        out[2][i] = b;
+    }
+    out
+}
+
+#[inline(always)]
+fn round_batch<T: Copy + Default>(values: &[f32; BATCH], round: impl Fn(f32) -> T) -> [T; BATCH] {
+    let mut out = [T::default(); BATCH];
+    for (out, &value) in out.iter_mut().zip(values) {
+        *out = round(value);
+    }
+    out
+}
+
+/// Like [`convert_row`], for samples on a scale of 0 to 255 that are neither
+/// rounded nor clamped. `round` turns the results into the output type.
+pub fn convert_row_f32<T: Copy + Default>(
+    model: ColorModel,
+    rows: &[&[f32]],
+    out: &mut [T],
+    round: impl Fn(f32) -> T,
+) {
+    let samples = |i: usize, start: usize| batch(rows[i], start, 0.0);
+    let rgb = |start| batch_to_rgb_f32(&samples(0, start), &samples(1, start), &samples(2, start));
     match model {
-        ColorModel::Gray => out.copy_from_slice(&rows[0]),
-        ColorModel::YCbCr => {
-            let samples = rows[0].iter().zip(&rows[1]).zip(&rows[2]);
-            for (out, ((&y, &cb), &cr)) in out.chunks_exact_mut(3).zip(samples) {
-                out.copy_from_slice(&ycc_to_rgb(y, cb, cr));
+        ColorModel::YCbCr => in_batches::<T, { 3 * BATCH }>(out, |start, out| {
+            let rgb = rgb(start);
+            let r = round_batch(&rgb[0], &round);
+            let g = round_batch(&rgb[1], &round);
+            let b = round_batch(&rgb[2], &round);
+            for (i, out) in out.chunks_exact_mut(3).enumerate() {
+                out.copy_from_slice(&[r[i], g[i], b[i]]);
             }
+        }),
+        ColorModel::Ycck => in_batches::<T, { 4 * BATCH }>(out, |start, out| {
+            let rgb = rgb(start);
+            let c = round_batch(&rgb[0], |v| round(255.0 - v));
+            let m = round_batch(&rgb[1], |v| round(255.0 - v));
+            let y = round_batch(&rgb[2], |v| round(255.0 - v));
+            let k = round_batch(&samples(3, start), &round);
+            for (i, out) in out.chunks_exact_mut(4).enumerate() {
+                out.copy_from_slice(&[c[i], m[i], y[i], k[i]]);
+            }
+        }),
+        ColorModel::Gray | ColorModel::Rgb | ColorModel::Cmyk => {
+            interleave(rows, out, round);
         }
-        ColorModel::Ycck => {
-            let samples = rows[0].iter().zip(&rows[1]).zip(&rows[2]).zip(&rows[3]);
-            for (out, (((&y, &cb), &cr), &k)) in out.chunks_exact_mut(4).zip(samples) {
-                let [r, g, b] = ycc_to_rgb(y, cb, cr);
-                out.copy_from_slice(&[255 - r, 255 - g, 255 - b, k]);
+    }
+}
+
+/// Converts a batch of pixels. Red ends up in the lowest byte, then green and
+/// blue.
+#[inline(always)]
+fn batch_to_rgb(y: &[u8; BATCH], cb: &[u8; BATCH], cr: &[u8; BATCH]) -> [u32; BATCH] {
+    let mut out = [0; BATCH];
+    for i in 0..BATCH {
+        let [r, g, b] = ycc_to_rgb(y[i], cb[i], cr[i]);
+        out[i] = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+    }
+    out
+}
+
+/// Combines one row of each component into interleaved pixels.
+pub fn convert_row(model: ColorModel, rows: &[&[u8]], out: &mut [u8]) {
+    let rgb = |start: usize| {
+        batch_to_rgb(
+            &batch(rows[0], start, 0),
+            &batch(rows[1], start, 0),
+            &batch(rows[2], start, 0),
+        )
+    };
+    match model {
+        ColorModel::Gray => out.copy_from_slice(rows[0]),
+        ColorModel::YCbCr => in_batches::<u8, { 3 * BATCH }>(out, |start, out| {
+            // Four pixels at once fill twelve bytes.
+            for (out, p) in out.chunks_exact_mut(12).zip(rgb(start).chunks_exact(4)) {
+                let low = u64::from(p[0]) | u64::from(p[1]) << 24 | u64::from(p[2]) << 48;
+                out[..8].copy_from_slice(&low.to_le_bytes());
+                out[8..].copy_from_slice(&(p[2] >> 16 | p[3] << 8).to_le_bytes());
             }
-        }
-        ColorModel::Rgb | ColorModel::Cmyk => {
-            for (i, row) in rows.iter().enumerate() {
-                for (out, &sample) in out.chunks_exact_mut(rows.len()).zip(row) {
-                    out[i] = sample;
-                }
+        }),
+        ColorModel::Ycck => in_batches::<u8, { 4 * BATCH }>(out, |start, out| {
+            let pixels = rgb(start).into_iter().zip(batch(rows[3], start, 0));
+            for (out, (rgb, k)) in out.chunks_exact_mut(4).zip(pixels) {
+                out.copy_from_slice(&((rgb ^ 0xFF_FFFF) | u32::from(k) << 24).to_le_bytes());
             }
+        }),
+        ColorModel::Rgb | ColorModel::Cmyk => interleave(rows, out, |sample| sample),
+    }
+}
+
+/// Puts each row in its channel.
+fn interleave<S: Copy, T>(rows: &[&[S]], out: &mut [T], convert: impl Fn(S) -> T) {
+    for (i, row) in rows.iter().enumerate() {
+        for (out, &sample) in out.chunks_exact_mut(rows.len()).zip(*row) {
+            out[i] = convert(sample);
         }
     }
 }

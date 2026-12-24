@@ -252,6 +252,8 @@ impl<'a> Encoder<'a> {
                     height: 0,
                     blocks_x: 0,
                     coefs: Vec::new(),
+                    nonzero: Vec::new(),
+                    larger: Vec::new(),
                 }
             })
             .collect();
@@ -265,7 +267,11 @@ impl<'a> Encoder<'a> {
             mcus_y: 0,
             components,
         };
-        frame.allocate();
+        frame.set_sizes();
+        frame.allocate(frame.mcus_y);
+        for component in &mut frame.components {
+            component.larger = vec![[0; 2]; component.coefs.len()];
+        }
         (frame, quantizers)
     }
 }

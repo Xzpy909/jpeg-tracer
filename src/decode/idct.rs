@@ -6,6 +6,7 @@
 //! first pass keeps 2 extra bits. libjpeg's accurate integer method uses the
 //! same precision, which is what makes the pixels comparable exactly.
 
+use crate::lanes::{transpose_f32, transpose_i16};
 use crate::tables::{C1, C2, C3, C5, C6, C7};
 
 const FRACTION_BITS: u32 = 13;
@@ -13,133 +14,154 @@ const PASS1_BITS: u32 = 2;
 
 /// Far above what 8-bit samples produce (about 1024), low enough that damaged
 /// data cannot overflow the sums below.
-const COEF_LIMIT: i32 = 8191;
-const PASS1_LIMIT: i32 = 16383;
+const COEF_LIMIT: i16 = 8191;
+const PASS1_LIMIT: i16 = 16383;
 
 /// Turns one block of coefficients in natural order into 8x8 samples, written
-/// to `out` with `stride` bytes between rows.
-pub fn idct_block(coefs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize) {
-    if coefs[1..].iter().all(|&c| c == 0) {
-        let dc = dequantize(coefs[0], quant[0]);
+/// to `out` with `stride` bytes between rows. `nonzero` is as in
+/// [`Component::nonzero`](crate::frame::Component::nonzero).
+#[inline]
+pub fn idct_block(
+    coefs: &[i16; 64],
+    nonzero: u64,
+    quant: &[u16; 64],
+    out: &mut [u8],
+    stride: usize,
+) {
+    if nonzero >> 1 == 0 {
+        let dc = i32::from(dequantize(coefs[0], quant[0]));
         let sample = (((dc + 4) >> 3) + 128).clamp(0, 255) as u8;
         for row in out.chunks_mut(stride).take(8) {
             row[..8].fill(sample);
         }
         return;
     }
+    idct_full(coefs, quant, out, stride);
+}
 
-    let mut work = [0i32; 64];
+fn idct_full(coefs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize) {
+    let mut rows = [[0; 8]; 8];
+    let dequantized = rows.as_flattened_mut().iter_mut();
+    for (value, (&coef, &step)) in dequantized.zip(coefs.iter().zip(quant)) {
+        *value = dequantize(coef, step);
+    }
+    let mut half = [[0; 8]; 8];
+    idct_1d::<{ FRACTION_BITS - PASS1_BITS }, PASS1_LIMIT>(&rows, &mut half);
+    transpose_i16(&half, &mut rows);
+    // The transform is scaled up by 8 over both passes.
+    idct_1d::<{ FRACTION_BITS + PASS1_BITS + 3 }, { i16::MAX }>(&rows, &mut half);
+    transpose_i16(&half, &mut rows);
+    let mut samples = [0; 64];
+    for (sample, value) in samples.iter_mut().zip(rows.as_flattened()) {
+        *sample = value.saturating_add(128).clamp(0, 255) as u8;
+    }
+    for (out, row) in out.chunks_mut(stride).zip(samples.chunks_exact(8)) {
+        out[..8].copy_from_slice(row);
+    }
+}
+
+#[inline(always)]
+fn dequantize(coef: i16, quant: u16) -> i16 {
+    // Capping the step makes no difference after the limit below.
+    let step = quant.min(i16::MAX as u16) as i16;
+    saturate(i32::from(coef) * i32::from(step)).clamp(-COEF_LIMIT, COEF_LIMIT)
+}
+
+#[inline(always)]
+fn saturate(value: i32) -> i16 {
+    value.clamp(i16::MIN.into(), i16::MAX.into()) as i16
+}
+
+/// One-dimensional transform of each column. The result is scaled up by
+/// `sqrt(8) * 2^FRACTION_BITS`, then divided by `2^SHIFT`, rounded to nearest
+/// and kept within `LIMIT`.
+///
+/// Written so that all factors and what they are multiplied with fit in 16
+/// bits, for which processors have fast instructions. The limits of the input
+/// see to it that the sums do.
+#[inline(always)]
+fn idct_1d<const SHIFT: u32, const LIMIT: i16>(s: &[[i16; 8]; 8], out: &mut [[i16; 8]; 8]) {
+    // Sum of two products.
+    let rotate = |a: i16, fa: i16, b: i16, fb: i16| {
+        i32::from(a) * i32::from(fa) + i32::from(b) * i32::from(fb)
+    };
+    let round = |v: i32| saturate((v + (1 << (SHIFT - 1))) >> SHIFT).clamp(-LIMIT, LIMIT);
+
+    // One loop with everything in it is what the compiler vectorizes best.
     for x in 0..8 {
-        let mut column = [0i32; 8];
-        for (y, value) in column.iter_mut().enumerate() {
-            *value = dequantize(coefs[y * 8 + x], quant[y * 8 + x]);
-        }
-        let column = idct_1d(column);
-        for (y, &value) in column.iter().enumerate() {
-            work[y * 8 + x] =
-                descale(value, FRACTION_BITS - PASS1_BITS).clamp(-PASS1_LIMIT, PASS1_LIMIT);
+        let [s0, s1, s2, s3] = [s[0][x], s[1][x], s[2][x], s[3][x]];
+        let [s4, s5, s6, s7] = [s[4][x], s[5][x], s[6][x], s[7][x]];
+
+        // Even half. The published factors are 4433 = 0.541196100,
+        // 6270 = 0.765366865 and 15137 = 1.847759065.
+        let e2 = rotate(s2, 4433, s6, 4433 - 15137);
+        let e3 = rotate(s2, 4433 + 6270, s6, 4433);
+        let e0 = i32::from(s0.wrapping_add(s4)) << FRACTION_BITS;
+        let e1 = i32::from(s0.wrapping_sub(s4)) << FRACTION_BITS;
+        let even = [e0 + e3, e1 + e2, e1 - e2, e0 - e3];
+
+        // Odd half. 9633 = 1.175875602, 7373 = 0.899976223, 20995 = 2.562915447,
+        // 16069 = 1.961570560, 3196 = 0.390180644, 12299 = 1.501321110,
+        // 25172 = 3.072711026, 16819 = 2.053119869, 2446 = 0.298631336.
+        let (s37, s15) = (s3.wrapping_add(s7), s1.wrapping_add(s5));
+        let z37 = rotate(s37, 9633 - 16069, s15, 9633);
+        let z15 = rotate(s37, 9633, s15, 9633 - 3196);
+        let odd = [
+            z15 + rotate(s1, 12299 - 7373, s7, -7373),
+            z37 + rotate(s3, 25172 - 20995, s5, -20995),
+            z15 + rotate(s5, 16819 - 20995, s3, -20995),
+            z37 + rotate(s7, 2446 - 7373, s1, -7373),
+        ];
+
+        for i in 0..4 {
+            out[i][x] = round(even[i] + odd[i]);
+            out[7 - i][x] = round(even[i] - odd[i]);
         }
     }
-    for (row, out) in work.chunks_exact(8).zip(out.chunks_mut(stride)) {
-        let row = idct_1d(row.try_into().expect("rows have 8 values"));
-        for (sample, &value) in out[..8].iter_mut().zip(&row) {
-            // The transform is scaled up by 8 over both passes.
-            let value = descale(value, FRACTION_BITS + PASS1_BITS + 3);
-            *sample = (value + 128).clamp(0, 255) as u8;
-        }
-    }
-}
-
-#[inline]
-fn dequantize(coef: i16, quant: u16) -> i32 {
-    // At most 2^15 * (2^16 - 1), which fits.
-    (i32::from(coef) * i32::from(quant)).clamp(-COEF_LIMIT, COEF_LIMIT)
-}
-
-/// Divides by 2^bits, rounding to nearest.
-#[inline]
-fn descale(value: i32, bits: u32) -> i32 {
-    (value + (1 << (bits - 1))) >> bits
-}
-
-/// One-dimensional transform. The result is scaled up by
-/// `sqrt(8) * 2^FRACTION_BITS`.
-#[inline]
-fn idct_1d(s: [i32; 8]) -> [i32; 8] {
-    // Even half. 4433 = 0.541196100, 6270 = 0.765366865, 15137 = 1.847759065.
-    let rotate = (s[2] + s[6]) * 4433;
-    let e2 = rotate - s[6] * 15137;
-    let e3 = rotate + s[2] * 6270;
-    let e0 = (s[0] + s[4]) << FRACTION_BITS;
-    let e1 = (s[0] - s[4]) << FRACTION_BITS;
-    let even = [e0 + e3, e1 + e2, e1 - e2, e0 - e3];
-
-    // Odd half. 9633 = 1.175875602, 7373 = 0.899976223, 20995 = 2.562915447,
-    // 16069 = 1.961570560, 3196 = 0.390180644, 12299 = 1.501321110,
-    // 25172 = 3.072711026, 16819 = 2.053119869, 2446 = 0.298631336.
-    let shared = (s[7] + s[3] + s[5] + s[1]) * 9633;
-    let z17 = (s[1] + s[7]) * -7373;
-    let z35 = (s[3] + s[5]) * -20995;
-    let z37 = (s[3] + s[7]) * -16069 + shared;
-    let z15 = (s[1] + s[5]) * -3196 + shared;
-    let odd = [
-        s[1] * 12299 + z17 + z15,
-        s[3] * 25172 + z35 + z37,
-        s[5] * 16819 + z35 + z15,
-        s[7] * 2446 + z17 + z37,
-    ];
-
-    [
-        even[0] + odd[0],
-        even[1] + odd[1],
-        even[2] + odd[2],
-        even[3] + odd[3],
-        even[3] - odd[3],
-        even[2] - odd[2],
-        even[1] - odd[1],
-        even[0] - odd[0],
-    ]
 }
 
 /// Turns dequantized coefficients in natural order into samples centered on
 /// zero.
+#[inline]
 pub fn idct_block_f32(block: &mut [[f32; 8]; 8]) {
     // Rows, then columns. Each pass scales up by sqrt(8).
-    for row in block.iter_mut() {
-        *row = row.map(|v| v / 8.0);
+    for value in block.as_flattened_mut() {
+        *value /= 8.0;
     }
-    for _ in 0..2 {
-        let rows = block.map(idct_1d_f32);
-        *block = std::array::from_fn(|y| std::array::from_fn(|x| rows[x][y]));
-    }
+    let (mut columns, mut half) = ([[0.0; 8]; 8], [[0.0; 8]; 8]);
+    transpose_f32(block, &mut columns);
+    idct_1d_f32(&columns, &mut half);
+    transpose_f32(&half, &mut columns);
+    idct_1d_f32(&columns, block);
 }
 
-/// One-dimensional transform, scaled up by `sqrt(8)`. The reverse of the one in
-/// `encode::fdct`.
-#[inline]
-fn idct_1d_f32(s: [f32; 8]) -> [f32; 8] {
-    let (sum, difference) = (s[0] + s[4], s[0] - s[4]);
-    let outer = C2 * s[2] + C6 * s[6];
-    let inner = C6 * s[2] - C2 * s[6];
-    let even = [
-        sum + outer,
-        difference + inner,
-        difference - inner,
-        sum - outer,
-    ];
-    let odd = [
-        C1 * s[1] + C3 * s[3] + C5 * s[5] + C7 * s[7],
-        C3 * s[1] - C7 * s[3] - C1 * s[5] - C5 * s[7],
-        C5 * s[1] - C1 * s[3] + C7 * s[5] + C3 * s[7],
-        C7 * s[1] - C5 * s[3] + C3 * s[5] - C1 * s[7],
-    ];
-    std::array::from_fn(|i| {
-        if i < 4 {
-            even[i] + odd[i]
-        } else {
-            even[7 - i] - odd[7 - i]
+/// One-dimensional transform of each column, scaled up by `sqrt(8)`. The
+/// reverse of the one in `encode::fdct`.
+#[inline(always)]
+fn idct_1d_f32(s: &[[f32; 8]; 8], out: &mut [[f32; 8]; 8]) {
+    for x in 0..8 {
+        let [s0, s1, s2, s3] = [s[0][x], s[1][x], s[2][x], s[3][x]];
+        let [s4, s5, s6, s7] = [s[4][x], s[5][x], s[6][x], s[7][x]];
+        let (sum, difference) = (s0 + s4, s0 - s4);
+        let outer = C2 * s2 + C6 * s6;
+        let inner = C6 * s2 - C2 * s6;
+        let even = [
+            sum + outer,
+            difference + inner,
+            difference - inner,
+            sum - outer,
+        ];
+        let odd = [
+            C1 * s1 + C3 * s3 + C5 * s5 + C7 * s7,
+            C3 * s1 - C7 * s3 - C1 * s5 - C5 * s7,
+            C5 * s1 - C1 * s3 + C7 * s5 + C3 * s7,
+            C7 * s1 - C5 * s3 + C3 * s5 - C1 * s7,
+        ];
+        for i in 0..4 {
+            out[i][x] = even[i] + odd[i];
+            out[7 - i][x] = even[i] - odd[i];
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -179,7 +201,7 @@ mod tests {
                 coefs[(random() % 64) as usize] = (random() % 401) as i16 - 200;
             }
             let mut out = [0u8; 64];
-            idct_block(&coefs, &[1; 64], &mut out, 8);
+            idct_block(&coefs, u64::MAX, &[1; 64], &mut out, 8);
             let mut precise =
                 std::array::from_fn(|y| std::array::from_fn(|x| f32::from(coefs[y * 8 + x])));
             idct_block_f32(&mut precise);
@@ -204,7 +226,7 @@ mod tests {
                     i16::MAX
                 }
             });
-            idct_block(&coefs, &[u16::MAX; 64], &mut [0; 64], 8);
+            idct_block(&coefs, u64::MAX, &[u16::MAX; 64], &mut [0; 64], 8);
         }
     }
 }

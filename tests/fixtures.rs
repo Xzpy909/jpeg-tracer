@@ -55,6 +55,19 @@ fn same_pixels_as_libjpeg_turbo() {
 }
 
 #[test]
+fn same_pixels_in_one_go_and_in_two_steps() {
+    // Files whose only scan is followed by the end of the image are decoded a
+    // few rows at a time. A comment in between prevents that.
+    for name in all_fixtures() {
+        let jpeg = fixture(&format!("{name}.jpg"));
+        let (rest, end) = jpeg.split_at(jpeg.len() - 2);
+        assert_eq!(end, [0xFF, 0xD9]);
+        let longer = [rest, &segment(0xFE, b"comment"), end].concat();
+        assert_eq!(decode(&jpeg).unwrap(), decode(&longer).unwrap(), "{name}");
+    }
+}
+
+#[test]
 fn formats() {
     assert_eq!(
         decode(&fixture("gray.jpg")).unwrap().format,

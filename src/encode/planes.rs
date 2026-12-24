@@ -126,8 +126,14 @@ fn average(full: &[f32], width: usize, across: usize, down: usize) -> Vec<f32> {
         .zip(full.chunks_exact(width * down))
     {
         for row in rows.chunks_exact(width) {
-            for (out, group) in out.iter_mut().zip(row.chunks_exact(across)) {
-                *out += group.iter().sum::<f32>() * scale;
+            if across == 2 {
+                for (out, pair) in out.iter_mut().zip(row.chunks_exact(2)) {
+                    *out += (pair[0] + pair[1]) * scale;
+                }
+            } else {
+                for (out, group) in out.iter_mut().zip(row.chunks_exact(across)) {
+                    *out += group.iter().sum::<f32>() * scale;
+                }
             }
         }
     }
@@ -137,29 +143,33 @@ fn average(full: &[f32], width: usize, across: usize, down: usize) -> Vec<f32> {
 /// Enlarges a strip by 1 or 2 in each direction like most decoders do: three
 /// parts of the nearest sample and one part of the next.
 fn enlarge(small: &[f32], width: usize, across: usize, down: usize) -> Vec<f32> {
-    let nearest_and_next = |i: usize, factor: usize, size: usize| {
-        let near = i / factor;
-        let next = match (factor, i % 2) {
+    let height = small.len() / width;
+    let mut out = vec![0.0; small.len() * across * down];
+    let mut mixed = vec![0.0; width];
+    for (y, out) in out.chunks_exact_mut(width * across).enumerate() {
+        let near = y / down;
+        let next = match (down, y % 2) {
             (1, _) => near,
             (_, 0) => near.saturating_sub(1),
-            _ => (near + 1).min(size - 1),
+            _ => (near + 1).min(height - 1),
         };
-        (near, next)
-    };
-    let height = small.len() / width;
-    let columns: Vec<(usize, usize)> = (0..width * across)
-        .map(|x| nearest_and_next(x, across, width))
-        .collect();
-    let mut out = Vec::with_capacity(small.len() * across * down);
-    for y in 0..height * down {
-        let (near, next) = nearest_and_next(y, down, height);
         let (near, next) = (&small[near * width..], &small[next * width..]);
-        let column = |x: usize| 0.75 * near[x] + 0.25 * next[x];
-        out.extend(
-            columns
-                .iter()
-                .map(|&(near, next)| 0.75 * column(near) + 0.25 * column(next)),
-        );
+        let rows = near[..width].iter().zip(&next[..width]);
+        for (mixed, (&near, &next)) in mixed.iter_mut().zip(rows) {
+            *mixed = 0.75 * near + 0.25 * next;
+        }
+        if across == 1 {
+            out.copy_from_slice(&mixed);
+            continue;
+        }
+        // The outermost samples have no neighbor to mix with.
+        out[0] = mixed[0];
+        out[2 * width - 1] = mixed[width - 1];
+        let neighbors = mixed.iter().zip(&mixed[1..]);
+        for (out, (&left, &right)) in out[1..].chunks_exact_mut(2).zip(neighbors) {
+            out[0] = 0.75 * left + 0.25 * right;
+            out[1] = 0.75 * right + 0.25 * left;
+        }
     }
     out
 }
@@ -202,19 +212,28 @@ fn quantize_row(
         return;
     }
     let factors = quantizer.table.map(|step| 1.0 / (SCALE * f32::from(step)));
-    let blocks = &mut component.coefs[y * component.blocks_x..][..used];
-    for (x, (out, &visible)) in blocks.iter_mut().zip(visible).enumerate() {
-        let mut block: [[f32; 8]; 8] = std::array::from_fn(|row| {
-            let row = &samples[row * stride + x * 8..][..8];
-            row.try_into().expect("8 samples")
-        });
+    let first = y * component.blocks_x;
+    let coefs = component.coefs[first..][..used].iter_mut();
+    let masks = component.nonzero[first..]
+        .iter_mut()
+        .zip(&mut component.larger[first..]);
+    for (x, ((coefs, masks), &visible)) in coefs.zip(masks).zip(visible).enumerate() {
+        let mut block = [[0.0; 8]; 8];
+        for (row, line) in block.iter_mut().zip(samples.chunks(stride)) {
+            row.copy_from_slice(&line[x * 8..][..8]);
+        }
         fdct_block(&mut block);
-        let mut values = factors;
-        for (value, &coef) in values.iter_mut().zip(block.as_flattened()) {
-            *value *= coef;
+        let mut values = [0.0; 64];
+        for (value, (&coef, &factor)) in values
+            .iter_mut()
+            .zip(block.as_flattened().iter().zip(&factors))
+        {
+            *value = coef * factor;
         }
         let bit_price = quantizer.bit_price(visible);
-        *out = choose_levels(&values, &quantizer.weights, bit_price, costs);
+        let chosen = choose_levels(&values, &quantizer.weights, bit_price, costs);
+        *coefs = chosen.levels;
+        (*masks.0, *masks.1) = (chosen.nonzero, chosen.larger);
     }
 }
 

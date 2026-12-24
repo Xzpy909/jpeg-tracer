@@ -39,6 +39,7 @@ mod decode;
 mod encode;
 mod error;
 mod frame;
+mod lanes;
 mod tables;
 
 pub use decode::{

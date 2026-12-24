@@ -127,6 +127,29 @@ the two are close, with a small lead for jpeg-tracer on average and a tie on
 
 `tools/compare_decoders.py` repeats the measurement on your own images.
 
+## How fast it is
+
+Milliseconds per megapixel on one thread of a 2.1 GHz server processor, without
+reading and writing files. Less is better. These are averages over five photos
+of 9 to 56 megapixels, with quality 85 and 4:2:0.
+
+| | jpeg-tracer | libjpeg-turbo 2.1.5 | Jpegli |
+|---|---|---|---|
+| Decode baseline | 5.1 | 3.2 | 7.5 |
+| Decode progressive | 9.6 | 8.9 | 13.7 |
+| Decode baseline, 8 bits, high precision | 10.0 | | |
+| Encode progressive | 16.0 | 14.9 | 13.4 |
+| Encode baseline | 11.9 | 6.4 | 7.4 |
+
+The other two choose instructions for the processor they run on. jpeg-tracer
+leaves that to the compiler, because it would take unsafe code. Compiled for
+newer processors (`-C target-cpu=x86-64-v3`), it decodes about 10 % faster.
+
+Decoding the usual kind of baseline file takes little more memory than the
+pixels. Progressive files take two to three times as much, with every decoder.
+
+`cargo run --release --example speed -- photo.jpg` measures your own photos.
+
 ## Goal
 
 Quality at least that of [Jpegli](https://github.com/google/jpegli): for

@@ -17,7 +17,8 @@ use crate::tables::{HuffmanSpec, STANDARD_AC, STANDARD_DC, ZIGZAG};
 use bits::find_marker;
 pub use gain_map::{GainMap, GainMapMetadata, IsoGainMap};
 use huffman::HuffmanTable;
-use scan::{decode_scan, HuffmanTables, ScanComponent, ScanHeader};
+use render::Renderer;
+use scan::{HuffmanTables, ScanComponent, ScanDecoder, ScanHeader};
 
 /// Pixel limit when [`Decoder::max_pixels`] is not called: 2^28, enough for
 /// 200-megapixel photos.
@@ -183,6 +184,8 @@ impl Image16 {
 /// What comes with the pixels of either depth. The fields are those of
 /// [`Image`].
 struct About {
+    /// The pixels, if they were made while reading.
+    pixels: Option<Vec<u8>>,
     inverted_cmyk: bool,
     icc_profile: Option<Vec<u8>>,
     exif: Option<Vec<u8>>,
@@ -211,8 +214,10 @@ impl<'a> Decoder<'a> {
 
     /// Refuses images with more pixels than this. The default is 2^28.
     ///
-    /// Decoding takes up to about 12 bytes of memory per pixel, 16 for CMYK. With
-    /// high precision it is twice as much.
+    /// Decoding takes up to about 10 bytes of memory per pixel, 13 for CMYK.
+    /// With 16 bits per sample it is up to 13 and 17. Baseline files with all
+    /// colors in one scan, the usual kind, take little more than the pixels
+    /// themselves, unless they are decoded with high precision.
     pub fn max_pixels(mut self, pixels: u64) -> Self {
         self.max_pixels = pixels;
         self
@@ -249,7 +254,7 @@ impl<'a> Decoder<'a> {
 
     /// Decodes the image to 8 bits per sample.
     pub fn decode(&self) -> Result<Image, Error> {
-        let (frame, model, about) = self.read()?;
+        let (frame, model, about) = self.read(!self.high_precision)?;
         Ok(Image {
             width: frame.width as u32,
             height: frame.height as u32,
@@ -258,10 +263,10 @@ impl<'a> Decoder<'a> {
             icc_profile: about.icc_profile,
             exif: about.exif,
             damage: about.damage,
-            data: if self.high_precision {
-                precise::render(frame, model, precise::to_u8)
-            } else {
-                render::render(frame, model)
+            data: match about.pixels {
+                Some(pixels) => pixels,
+                None if self.high_precision => precise::render(&frame, model, precise::to_u8),
+                None => render::render(&frame, model),
             },
         })
     }
@@ -272,7 +277,7 @@ impl<'a> Decoder<'a> {
     /// areas. This is for images that are edited further, shown on a screen
     /// with more than 8 bits, or stretched by an HDR gain map.
     pub fn decode16(&self) -> Result<Image16, Error> {
-        let (frame, model, about) = self.read()?;
+        let (frame, model, about) = self.read(false)?;
         Ok(Image16 {
             width: frame.width as u32,
             height: frame.height as u32,
@@ -285,13 +290,15 @@ impl<'a> Decoder<'a> {
             icc_profile: about.icc_profile,
             exif: about.exif,
             damage: about.damage,
-            data: precise::render(frame, model, precise::to_u16),
+            data: precise::render(&frame, model, precise::to_u16),
         })
     }
 
-    /// Reads the whole file, up to the step that makes pixels.
-    fn read(&self) -> Result<(Frame, ColorModel, About), Error> {
+    /// Reads the whole file, up to the step that makes pixels. With `render`,
+    /// that step may be done as well, and then the frame has no coefficients.
+    fn read(&self, render: bool) -> Result<(Frame, ColorModel, About), Error> {
         let mut state = State::new(self);
+        state.render = render;
         if let Err(error) = state.read_segments(false) {
             // What was decoded before the error is still worth showing.
             match error {
@@ -310,6 +317,7 @@ impl<'a> Decoder<'a> {
 
         let model = state.frame()?.1;
         let about = About {
+            pixels: state.pixels.take(),
             inverted_cmyk: pixel_format(model) == PixelFormat::Cmyk8
                 && state.adobe_transform.is_some(),
             icc_profile: state.icc_profile(),
@@ -346,6 +354,9 @@ struct State<'a> {
     huffman: HuffmanTables,
     restart_interval: usize,
     frame: Option<Frame>,
+    /// Whether to make 8-bit pixels while reading, if the file allows it.
+    render: bool,
+    pixels: Option<Vec<u8>>,
     jfif: bool,
     /// Color transform from the Adobe segment.
     adobe_transform: Option<u8>,
@@ -380,6 +391,8 @@ impl<'a> State<'a> {
             },
             restart_interval: 0,
             frame: None,
+            render: false,
+            pixels: None,
             jfif: false,
             adobe_transform: None,
             icc_chunks: Vec::new(),
@@ -574,6 +587,8 @@ impl<'a> State<'a> {
                 height: 0,
                 blocks_x: 0,
                 coefs: Vec::new(),
+                nonzero: Vec::new(),
+                larger: Vec::new(),
             });
         }
         self.frame = Some(Frame {
@@ -593,10 +608,9 @@ impl<'a> State<'a> {
     /// data ends.
     fn read_scan(&mut self, segment: &[u8], pos: usize) -> Result<usize, Error> {
         const BAD: Error = Error::Invalid("bad scan header");
-        let frame = self
-            .frame
-            .as_mut()
-            .ok_or(Error::Invalid("scan before the frame header"))?;
+        const NO_FRAME: Error = Error::Invalid("scan before the frame header");
+        let model = self.frame().map_err(|_| NO_FRAME)?.1;
+        let frame = self.frame.as_mut().ok_or(NO_FRAME)?;
         if self.scans == MAX_SCANS {
             return Err(Error::Invalid("too many scans"));
         }
@@ -649,10 +663,23 @@ impl<'a> State<'a> {
                 component.quant = Some(table.ok_or(Error::Invalid("missing quantization table"))?);
             }
         }
+        // When nothing but the end of the image follows, each part of it can be
+        // finished right away. That is much easier on memory.
+        let at_once = self.render
+            && self.scans == 0
+            && !frame.progressive
+            && count == frame.components.len()
+            && is_last_scan(self.data, pos);
         if self.scans == 0 {
-            frame.allocate();
+            frame.set_sizes();
+            frame.allocate(if at_once { 1 } else { frame.mcus_y });
         }
-        let end = decode_scan(
+        for c in &header.components {
+            if let Some(table) = &mut self.huffman.ac[c.ac_table] {
+                table.prepare_coefficients();
+            }
+        }
+        let mut scan = ScanDecoder::new(
             self.data,
             pos,
             frame,
@@ -660,6 +687,21 @@ impl<'a> State<'a> {
             &self.huffman,
             self.restart_interval,
         )?;
+        if at_once {
+            let mut renderer = Renderer::new(frame, model);
+            for mcu_y in 0..frame.mcus_y {
+                scan.decode_rows(frame, mcu_y, mcu_y + 1);
+                renderer.render_row(frame, mcu_y, mcu_y);
+                for component in &mut frame.components {
+                    component.coefs.as_flattened_mut().fill(0);
+                    component.nonzero.fill(0);
+                }
+            }
+            self.pixels = Some(renderer.finish());
+        } else {
+            scan.decode_rows(frame, 0, frame.mcus_y);
+        }
+        let end = scan.finish();
         self.scans += 1;
         if let Some(damage) = end.damage {
             self.note_damage(damage);
@@ -712,6 +754,19 @@ impl<'a> State<'a> {
                 .copied()
                 .collect(),
         )
+    }
+}
+
+/// Whether only the end of the image, or of the file, follows the scan whose
+/// data starts at `pos`.
+fn is_last_scan(data: &[u8], mut pos: usize) -> bool {
+    loop {
+        match find_marker(data, pos) {
+            // Restart markers are part of the data.
+            Some((at, 0xD0..=0xD7)) => pos = at + 2,
+            Some((_, code)) => return code == 0xD9,
+            None => return true,
+        }
     }
 }
 
