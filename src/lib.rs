@@ -15,6 +15,12 @@
 //! [`Encoder`] writes baseline and progressive files in grayscale, YCbCr and
 //! CMYK.
 //!
+//! # Precision
+//!
+//! [`Decoder::decode`] gives the same pixels as libjpeg-turbo.
+//! [`Decoder::high_precision`] and, with 16 bits per sample,
+//! [`Decoder::decode16`] come closer to the original image.
+//!
 //! # HDR photos
 //!
 //! Phones store HDR photos as a normal photo plus a gain map.
@@ -35,7 +41,9 @@ mod error;
 mod frame;
 mod tables;
 
-pub use decode::{Decoder, GainMap, GainMapMetadata, Image, Info, IsoGainMap, PixelFormat};
+pub use decode::{
+    Decoder, GainMap, GainMapMetadata, Image, Image16, Info, IsoGainMap, PixelFormat, PixelFormat16,
+};
 pub use encode::{Encoder, Subsampling};
 pub use error::{EncodeError, Error};
 

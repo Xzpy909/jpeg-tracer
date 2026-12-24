@@ -5,6 +5,7 @@ mod bits;
 mod gain_map;
 mod huffman;
 mod idct;
+mod precise;
 mod render;
 mod scan;
 mod upsample;
@@ -103,10 +104,89 @@ impl Image {
             PixelFormat::Cmyk8 => self
                 .data
                 .chunks_exact(4)
-                .flat_map(|p| cmyk_to_rgb([p[0], p[1], p[2], p[3]], self.inverted_cmyk))
+                .flat_map(|p| {
+                    let cmyk = [p[0], p[1], p[2], p[3]].map(u32::from);
+                    cmyk_to_rgb(cmyk, 255, self.inverted_cmyk).map(|v| v as u8)
+                })
                 .collect(),
         }
     }
+}
+
+/// Layout of the pixels in [`Image16::data`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum PixelFormat16 {
+    /// One value per pixel.
+    Gray16,
+    /// Red, green, blue.
+    Rgb16,
+    /// Cyan, magenta, yellow, black, as stored in the file. See
+    /// [`Image16::inverted_cmyk`].
+    Cmyk16,
+}
+
+impl PixelFormat16 {
+    /// Values per pixel.
+    pub fn channels(self) -> usize {
+        match self {
+            PixelFormat16::Gray16 => 1,
+            PixelFormat16::Rgb16 => 3,
+            PixelFormat16::Cmyk16 => 4,
+        }
+    }
+}
+
+/// A decoded image with 16 bits per sample, from [`Decoder::decode16`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Image16 {
+    /// Width in pixels.
+    pub width: u32,
+    /// Height in pixels.
+    pub height: u32,
+    /// Layout of `data`.
+    pub format: PixelFormat16,
+    /// Pixels row by row from the top left, without padding. 65535 stands for
+    /// what is 255 in 8 bits.
+    pub data: Vec<u16>,
+    /// Whether 65535 means no ink in [`PixelFormat16::Cmyk16`] data. See
+    /// [`Image::inverted_cmyk`].
+    pub inverted_cmyk: bool,
+    /// See [`Image::icc_profile`].
+    pub icc_profile: Option<Vec<u8>>,
+    /// See [`Image::exif`].
+    pub exif: Option<Vec<u8>>,
+    /// See [`Image::damage`].
+    pub damage: Option<&'static str>,
+}
+
+impl Image16 {
+    /// The pixels as 16-bit RGB. CMYK is converted with a simple formula, not
+    /// with the color profile.
+    pub fn to_rgb16(&self) -> Vec<u16> {
+        match self.format {
+            PixelFormat16::Rgb16 => self.data.clone(),
+            PixelFormat16::Gray16 => self.data.iter().flat_map(|&v| [v; 3]).collect(),
+            PixelFormat16::Cmyk16 => self
+                .data
+                .chunks_exact(4)
+                .flat_map(|p| {
+                    let cmyk = [p[0], p[1], p[2], p[3]].map(u32::from);
+                    cmyk_to_rgb(cmyk, 65535, self.inverted_cmyk).map(|v| v as u16)
+                })
+                .collect(),
+        }
+    }
+}
+
+/// What comes with the pixels of either depth. The fields are those of
+/// [`Image`].
+struct About {
+    inverted_cmyk: bool,
+    icc_profile: Option<Vec<u8>>,
+    exif: Option<Vec<u8>>,
+    damage: Option<&'static str>,
 }
 
 /// Decodes one JPEG file.
@@ -115,6 +195,7 @@ pub struct Decoder<'a> {
     data: &'a [u8],
     max_pixels: u64,
     strict: bool,
+    high_precision: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -124,12 +205,14 @@ impl<'a> Decoder<'a> {
             data,
             max_pixels: DEFAULT_MAX_PIXELS,
             strict: false,
+            high_precision: false,
         }
     }
 
     /// Refuses images with more pixels than this. The default is 2^28.
     ///
-    /// Decoding takes up to about 12 bytes of memory per pixel, 16 for CMYK.
+    /// Decoding takes up to about 12 bytes of memory per pixel, 16 for CMYK. With
+    /// high precision it is twice as much.
     pub fn max_pixels(mut self, pixels: u64) -> Self {
         self.max_pixels = pixels;
         self
@@ -138,6 +221,16 @@ impl<'a> Decoder<'a> {
     /// Whether any damage is an error. Off by default.
     pub fn strict(mut self, strict: bool) -> Self {
         self.strict = strict;
+        self
+    }
+
+    /// Whether [`Decoder::decode`] computes in floating point and rounds only
+    /// the result. Off by default.
+    ///
+    /// It takes longer. The pixels are on average closer to the original image,
+    /// but no longer identical to those of libjpeg-turbo.
+    pub fn high_precision(mut self, high_precision: bool) -> Self {
+        self.high_precision = high_precision;
         self
     }
 
@@ -154,8 +247,50 @@ impl<'a> Decoder<'a> {
         })
     }
 
-    /// Decodes the image.
+    /// Decodes the image to 8 bits per sample.
     pub fn decode(&self) -> Result<Image, Error> {
+        let (frame, model, about) = self.read()?;
+        Ok(Image {
+            width: frame.width as u32,
+            height: frame.height as u32,
+            format: pixel_format(model),
+            inverted_cmyk: about.inverted_cmyk,
+            icc_profile: about.icc_profile,
+            exif: about.exif,
+            damage: about.damage,
+            data: if self.high_precision {
+                precise::render(frame, model, precise::to_u8)
+            } else {
+                render::render(frame, model)
+            },
+        })
+    }
+
+    /// Decodes the image to 16 bits per sample, always with high precision.
+    ///
+    /// JPEG files hold more than 8 bits of precision, above all in smooth
+    /// areas. This is for images that are edited further, shown on a screen
+    /// with more than 8 bits, or stretched by an HDR gain map.
+    pub fn decode16(&self) -> Result<Image16, Error> {
+        let (frame, model, about) = self.read()?;
+        Ok(Image16 {
+            width: frame.width as u32,
+            height: frame.height as u32,
+            format: match pixel_format(model) {
+                PixelFormat::Gray8 => PixelFormat16::Gray16,
+                PixelFormat::Rgb8 => PixelFormat16::Rgb16,
+                PixelFormat::Cmyk8 => PixelFormat16::Cmyk16,
+            },
+            inverted_cmyk: about.inverted_cmyk,
+            icc_profile: about.icc_profile,
+            exif: about.exif,
+            damage: about.damage,
+            data: precise::render(frame, model, precise::to_u16),
+        })
+    }
+
+    /// Reads the whole file, up to the step that makes pixels.
+    fn read(&self) -> Result<(Frame, ColorModel, About), Error> {
         let mut state = State::new(self);
         if let Err(error) = state.read_segments(false) {
             // What was decoded before the error is still worth showing.
@@ -174,19 +309,15 @@ impl<'a> Decoder<'a> {
         }
 
         let model = state.frame()?.1;
-        let icc_profile = state.icc_profile();
-        let frame = state.frame.take().expect("checked above");
-        Ok(Image {
-            width: frame.width as u32,
-            height: frame.height as u32,
-            format: pixel_format(model),
+        let about = About {
             inverted_cmyk: pixel_format(model) == PixelFormat::Cmyk8
                 && state.adobe_transform.is_some(),
-            icc_profile,
+            icc_profile: state.icc_profile(),
             exif: state.exif.map(<[u8]>::to_vec),
             damage: state.damage,
-            data: render::render(frame, model),
-        })
+        };
+        let frame = state.frame.take().expect("checked above");
+        Ok((frame, model, about))
     }
 
     /// Decodes the gain map, the extra image that phones store after the photo

@@ -1,7 +1,7 @@
 //! Compares decoded pixels with those of libjpeg-turbo. The files come from
 //! `tools/make_fixtures.py`.
 
-use jpeg_tracer::{decode, Decoder, Error, GainMapMetadata, PixelFormat};
+use jpeg_tracer::{decode, Decoder, Error, GainMapMetadata, PixelFormat, PixelFormat16};
 use std::fs;
 use std::path::PathBuf;
 
@@ -67,6 +67,49 @@ fn formats() {
     let cmyk = decode(&fixture("cmyk.jpg")).unwrap();
     assert_eq!(cmyk.format, PixelFormat::Cmyk8);
     assert!(cmyk.inverted_cmyk);
+
+    let decode16 = |name| Decoder::new(&fixture(name)).decode16().unwrap();
+    assert_eq!(decode16("gray.jpg").format, PixelFormat16::Gray16);
+    assert_eq!(decode16("rgb.jpg").format, PixelFormat16::Rgb16);
+    let deep = decode16("cmyk.jpg");
+    assert_eq!(deep.format, PixelFormat16::Cmyk16);
+    assert!(deep.inverted_cmyk);
+    let mut squares = 0.0;
+    let small = cmyk.to_rgb8();
+    for (&deep, &small) in deep.to_rgb16().iter().zip(&small) {
+        squares += (f64::from(deep) / 257.0 - f64::from(small)).powi(2);
+    }
+    assert!((squares / small.len() as f64).sqrt() < 6.0);
+}
+
+/// High precision may differ from the reference, but not by much, and the two
+/// depths must agree.
+#[test]
+fn high_precision_stays_close() {
+    for name in all_fixtures() {
+        // Coarse quantization leaves the most room for other choices, and
+        // color at a quarter of the resolution is interpolated here only.
+        let limit = match name.as_str() {
+            "low_quality" => 30.0,
+            _ if name.contains("x4") || name.contains("_4x") => 10.0,
+            _ => 6.0,
+        };
+        let jpeg = fixture(&format!("{name}.jpg"));
+        let deep = Decoder::new(&jpeg).strict(true).decode16().unwrap();
+        let precise = Decoder::new(&jpeg).high_precision(true).decode().unwrap();
+        let want = fixture(&format!("{name}.raw"));
+        assert_eq!(deep.data.len(), want.len());
+        assert_eq!(precise.data.len(), want.len());
+
+        let mut squares = 0.0;
+        for ((&deep, &precise), &want) in deep.data.iter().zip(&precise.data).zip(&want) {
+            let value = f64::from(deep) / 257.0;
+            assert!((value - f64::from(precise)).abs() < 0.51, "{name}");
+            squares += (value - f64::from(want)).powi(2);
+        }
+        let error = (squares / want.len() as f64).sqrt();
+        assert!(error < limit, "{name}: {error}");
+    }
 }
 
 #[test]
@@ -291,6 +334,8 @@ fn damaged_files_never_panic() {
         if let Ok(image) = Decoder::new(jpeg).max_pixels(1 << 16).decode() {
             let pixels = image.width as usize * image.height as usize;
             assert_eq!(image.data.len(), pixels * image.format.bytes_per_pixel());
+            let deep = Decoder::new(jpeg).decode16().unwrap();
+            assert_eq!(deep.data.len(), image.data.len());
         }
         let _ = Decoder::new(jpeg).max_pixels(1 << 16).gain_map();
     };

@@ -14,6 +14,14 @@ pub const ZIGZAG: [u8; 64] = [
     53, 60, 61, 54, 47, 55, 62, 63,
 ];
 
+// The factors of the DCT in floating point: sqrt(2) * cos(k * pi / 16).
+pub const C1: f32 = 1.387_039_8;
+pub const C2: f32 = 1.306_563;
+pub const C3: f32 = 1.175_875_6;
+pub const C5: f32 = 0.785_694_96;
+pub const C6: f32 = 0.541_196_1;
+pub const C7: f32 = 0.275_899_38;
+
 /// A Huffman table as files store it: the number of codes of each length 1 to
 /// 16, and the symbols in code order.
 pub struct HuffmanSpec {

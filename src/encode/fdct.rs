@@ -1,5 +1,7 @@
 //! Forward DCT (T.81, A.3.3) in floating point.
 
+use crate::tables::{C1, C2, C3, C5, C6, C7};
+
 /// What the transform scales its results by.
 pub const SCALE: f32 = 8.0;
 
@@ -19,14 +21,6 @@ pub fn fdct_block(block: &mut [[f32; 8]; 8]) {
 /// center, odd ones only on the differences.
 #[inline]
 fn fdct_1d(samples: [f32; 8]) -> [f32; 8] {
-    // sqrt(2) * cos(k * pi / 16)
-    const C1: f32 = 1.387_039_8;
-    const C2: f32 = 1.306_563;
-    const C3: f32 = 1.175_875_6;
-    const C5: f32 = 0.785_694_96;
-    const C6: f32 = 0.541_196_1;
-    const C7: f32 = 0.275_899_38;
-
     let s: [f32; 4] = std::array::from_fn(|i| samples[i] + samples[7 - i]);
     let d: [f32; 4] = std::array::from_fn(|i| samples[i] - samples[7 - i]);
     let (outer, inner) = (s[0] + s[3], s[1] + s[2]);
