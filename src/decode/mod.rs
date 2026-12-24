@@ -3,6 +3,7 @@
 
 mod bits;
 mod frame;
+mod gain_map;
 mod huffman;
 mod idct;
 mod render;
@@ -14,6 +15,7 @@ use crate::error::Error;
 use crate::tables::{HuffmanSpec, STANDARD_AC, STANDARD_DC, ZIGZAG};
 use bits::find_marker;
 use frame::{Component, Frame};
+pub use gain_map::{GainMap, GainMapMetadata, IsoGainMap};
 use huffman::HuffmanTable;
 use scan::{decode_scan, HuffmanTables, ScanComponent, ScanHeader};
 
@@ -24,6 +26,10 @@ const DEFAULT_MAX_PIXELS: u64 = 1 << 28;
 /// Real progressive files have about ten scans. A small file with thousands
 /// over a large image would keep the decoder busy for minutes.
 const MAX_SCANS: usize = 500;
+
+/// How the segments with XMP and with ISO 21496-1 metadata start.
+const XMP: &[u8] = b"http://ns.adobe.com/xap/1.0/\0";
+const ISO_GAIN_MAP: &[u8] = b"urn:iso:std:iso:ts:21496:-1\0";
 
 /// Layout of the pixels in [`Image::data`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -183,6 +189,15 @@ impl<'a> Decoder<'a> {
             data: render::render(frame, model),
         })
     }
+
+    /// Decodes the gain map, the extra image that phones store after the photo
+    /// for HDR screens. `None` when the file has none.
+    ///
+    /// The photo is not decoded, and [`Decoder::decode`] does not apply the
+    /// map. An Exif orientation of the photo holds for the map too.
+    pub fn gain_map(&self) -> Result<Option<GainMap>, Error> {
+        gain_map::read(self)
+    }
 }
 
 fn pixel_format(model: ColorModel) -> PixelFormat {
@@ -207,6 +222,11 @@ struct State<'a> {
     /// ICC chunks with their sequence numbers.
     icc_chunks: Vec<(u8, &'a [u8])>,
     exif: Option<&'a [u8]>,
+    xmp: Option<&'a [u8]>,
+    /// Gain map settings in the form of ISO 21496-1.
+    iso_gain_map: Option<&'a [u8]>,
+    /// Where the index of the Multi-Picture Format is.
+    mpf: Option<usize>,
     scans: usize,
     damage: Option<&'static str>,
 }
@@ -234,6 +254,9 @@ impl<'a> State<'a> {
             adobe_transform: None,
             icc_chunks: Vec::new(),
             exif: None,
+            xmp: None,
+            iso_gain_map: None,
+            mpf: None,
             scans: 0,
             damage: None,
         }
@@ -305,6 +328,16 @@ impl<'a> State<'a> {
                 }
                 0xE2 if segment.starts_with(b"ICC_PROFILE\0") && segment.len() > 14 => {
                     self.icc_chunks.push((segment[12], &segment[14..]));
+                }
+                0xE1 if segment.starts_with(XMP) => {
+                    self.xmp.get_or_insert(&segment[XMP.len()..]);
+                }
+                0xE2 if segment.starts_with(ISO_GAIN_MAP) => {
+                    self.iso_gain_map
+                        .get_or_insert(&segment[ISO_GAIN_MAP.len()..]);
+                }
+                0xE2 if segment.starts_with(b"MPF\0") => {
+                    self.mpf.get_or_insert(pos - segment.len() + 4);
                 }
                 0xEE if segment.starts_with(b"Adobe") && segment.len() >= 12 => {
                     self.adobe_transform = Some(segment[11]);
