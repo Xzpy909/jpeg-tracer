@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/jpeg-tracer-logo-dark.svg">
+    <img src="assets/jpeg-tracer-logo-light.svg" alt="jpeg-tracer" width="480">
+  </picture>
+</p>
+
 # jpeg-tracer
 
 A JPEG codec in Rust with no dependencies and no unsafe code.
