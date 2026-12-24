@@ -1,22 +1,32 @@
 //! Turns pixels into the quantized coefficients of a frame.
 
 use super::fdct::{fdct_block, SCALE};
+use super::levels::{bit_costs, choose_levels, BitCosts};
+use super::quant::{visibility, Quantizer, Visibility};
+use super::scan::huffman_slot;
 use crate::color::{rgb_to_ycc, ColorModel};
 use crate::frame::{Component, Frame};
+use crate::tables::STANDARD_AC;
 
-/// Fills the coefficients of `frame` from interleaved pixels. With `invert`,
-/// every sample `v` counts as `255 - v`; YCbCr ignores it.
+/// Fills the coefficients of `frame` from interleaved pixels, with one
+/// quantizer for each component. With `invert`, every sample `v` counts as
+/// `255 - v`; YCbCr ignores it.
 ///
 /// Works through the image one row of MCUs at a time and never rounds before
 /// quantization.
-pub fn fill_frame(frame: &mut Frame, pixels: &[u8], model: ColorModel, invert: bool) {
+pub fn fill_frame(
+    frame: &mut Frame,
+    quantizers: &[Quantizer],
+    pixels: &[u8],
+    model: ColorModel,
+    invert: bool,
+) {
     let flip = if invert { 255 } else { 0 };
     let channels = frame.components.len();
     let width = frame.mcus_x * 8 * frame.h_max;
     let rows = 8 * frame.v_max;
     let mut full = vec![vec![0.0; width * rows]; channels];
-    let mut reduced = Vec::new();
-    let steps: Vec<[f32; 64]> = frame.components.iter().map(inverse_steps).collect();
+    let costs = STANDARD_AC.each_ref().map(bit_costs);
 
     for mcu_y in 0..frame.mcus_y {
         for row in 0..rows {
@@ -25,28 +35,35 @@ pub fn fill_frame(frame: &mut Frame, pixels: &[u8], model: ColorModel, invert: b
             let line = &pixels[y * frame.width * channels..][..frame.width * channels];
             split_row(model, line, flip, &mut full, row * width..(row + 1) * width);
         }
-        for ((component, full), steps) in frame.components.iter_mut().zip(&full).zip(&steps) {
+        let mut blocks = Vec::new();
+        for (index, component) in frame.components.iter_mut().enumerate() {
             let (across, down) = (frame.h_max / component.h, frame.v_max / component.v);
-            let samples = if across * down == 1 {
-                full
+            // Detail in brightness also hides errors in color.
+            if model != ColorModel::YCbCr || index == 0 {
+                blocks = visibility(&full[index], width);
+            }
+            let (samples, visible);
+            let (samples, visible) = if across * down == 1 {
+                (&full[index], &blocks)
             } else {
-                shrink(full, width, across, down, &mut reduced);
-                &reduced
+                samples = shrink(&full[index], width, across, down);
+                visible = average_blocks(&blocks, width / 8, across, down);
+                (&samples, &visible)
             };
-            let first = mcu_y * component.v;
+            let row = component.blocks_x;
             for y in 0..component.v {
-                let samples = &samples[y * 8 * component.blocks_x * 8..];
-                quantize_row(component, first + y, samples, steps);
+                quantize_row(
+                    component,
+                    mcu_y * component.v + y,
+                    &samples[y * 8 * row * 8..],
+                    &visible[y * row..],
+                    &quantizers[index],
+                    &costs[huffman_slot(component)],
+                );
             }
             pad_blocks(component, mcu_y);
         }
     }
-}
-
-/// What to multiply each transformed value by before rounding.
-fn inverse_steps(component: &Component) -> [f32; 64] {
-    let quant = component.quant.expect("set before encoding");
-    quant.map(|step| 1.0 / (SCALE * f32::from(step)))
 }
 
 /// Writes one row of pixels to the planes, centered on zero. Its last pixel
@@ -83,12 +100,27 @@ fn split_row(
     }
 }
 
+/// Reduces a strip of samples so that enlarging it again comes as close to the
+/// original as possible.
+fn shrink(full: &[f32], width: usize, across: usize, down: usize) -> Vec<f32> {
+    // The averages alone come out too soft, because decoders interpolate
+    // between them. So add what is lost on the way there and back.
+    let mut small = average(full, width, across, down);
+    let mut lost = enlarge(&small, width / across, across, down);
+    for (lost, &sample) in lost.iter_mut().zip(full) {
+        *lost = sample - *lost;
+    }
+    for (sample, lost) in small.iter_mut().zip(average(&lost, width, across, down)) {
+        *sample += lost;
+    }
+    small
+}
+
 /// Averages each group of `across` by `down` samples.
-fn shrink(full: &[f32], width: usize, across: usize, down: usize, out: &mut Vec<f32>) {
+fn average(full: &[f32], width: usize, across: usize, down: usize) -> Vec<f32> {
     let scale = 1.0 / (across * down) as f32;
     let small = width / across;
-    out.clear();
-    out.resize(full.len() / (across * down), 0.0);
+    let mut out = vec![0.0; full.len() / (across * down)];
     for (out, rows) in out
         .chunks_exact_mut(small)
         .zip(full.chunks_exact(width * down))
@@ -99,28 +131,90 @@ fn shrink(full: &[f32], width: usize, across: usize, down: usize, out: &mut Vec<
             }
         }
     }
+    out
+}
+
+/// Enlarges a strip by 1 or 2 in each direction like most decoders do: three
+/// parts of the nearest sample and one part of the next.
+fn enlarge(small: &[f32], width: usize, across: usize, down: usize) -> Vec<f32> {
+    let nearest_and_next = |i: usize, factor: usize, size: usize| {
+        let near = i / factor;
+        let next = match (factor, i % 2) {
+            (1, _) => near,
+            (_, 0) => near.saturating_sub(1),
+            _ => (near + 1).min(size - 1),
+        };
+        (near, next)
+    };
+    let height = small.len() / width;
+    let columns: Vec<(usize, usize)> = (0..width * across)
+        .map(|x| nearest_and_next(x, across, width))
+        .collect();
+    let mut out = Vec::with_capacity(small.len() * across * down);
+    for y in 0..height * down {
+        let (near, next) = nearest_and_next(y, down, height);
+        let (near, next) = (&small[near * width..], &small[next * width..]);
+        let column = |x: usize| 0.75 * near[x] + 0.25 * next[x];
+        out.extend(
+            columns
+                .iter()
+                .map(|&(near, next)| 0.75 * column(near) + 0.25 * column(next)),
+        );
+    }
+    out
+}
+
+/// Averages each group of `across` by `down` blocks.
+fn average_blocks(
+    blocks: &[Visibility],
+    width: usize,
+    across: usize,
+    down: usize,
+) -> Vec<Visibility> {
+    let part = |get: fn(&Visibility) -> f32| {
+        let values: Vec<f32> = blocks.iter().map(get).collect();
+        average(&values, width, across, down)
+    };
+    let activity = part(|block| block.log_activity);
+    let brightness = part(|block| block.brightness);
+    activity
+        .into_iter()
+        .zip(brightness)
+        .map(|(log_activity, brightness)| Visibility {
+            log_activity,
+            brightness,
+        })
+        .collect()
 }
 
 /// Transforms and quantizes one row of blocks.
-fn quantize_row(component: &mut Component, y: usize, samples: &[f32], steps: &[f32; 64]) {
+fn quantize_row(
+    component: &mut Component,
+    y: usize,
+    samples: &[f32],
+    visible: &[Visibility],
+    quantizer: &Quantizer,
+    costs: &BitCosts,
+) {
     let stride = component.blocks_x * 8;
     let used = component.width.div_ceil(8);
     if y >= component.height.div_ceil(8) {
         return;
     }
+    let factors = quantizer.table.map(|step| 1.0 / (SCALE * f32::from(step)));
     let blocks = &mut component.coefs[y * component.blocks_x..][..used];
-    for (x, out) in blocks.iter_mut().enumerate() {
+    for (x, (out, &visible)) in blocks.iter_mut().zip(visible).enumerate() {
         let mut block: [[f32; 8]; 8] = std::array::from_fn(|row| {
             let row = &samples[row * stride + x * 8..][..8];
             row.try_into().expect("8 samples")
         });
         fdct_block(&mut block);
-        for ((out, &value), &step) in out.iter_mut().zip(block.as_flattened()).zip(steps) {
-            // Baseline files hold AC values of up to 10 bits. The conversion
-            // cuts off the fraction, so this rounds to the nearest.
-            let value = (value * step).clamp(-1023.0, 1023.0);
-            *out = (value + 0.5f32.copysign(value)) as i16;
+        let mut values = factors;
+        for (value, &coef) in values.iter_mut().zip(block.as_flattened()) {
+            *value *= coef;
         }
+        let bit_price = quantizer.bit_price(visible);
+        *out = choose_levels(&values, &quantizer.weights, bit_price, costs);
     }
 }
 
@@ -149,5 +243,28 @@ fn pad_blocks(component: &mut Component, mcu_y: usize) {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shrinking_makes_up_for_interpolation() {
+        // A ramp with an edge, 32 by 16.
+        let full: Vec<f32> = (0..32 * 16)
+            .map(|i| (i % 32 + i / 32) as f32 + if i % 32 > 12 { 40.0 } else { 0.0 })
+            .collect();
+        for (across, down) in [(2, 1), (1, 2), (2, 2)] {
+            let error = |small: &[f32]| -> f32 {
+                let large = enlarge(small, 32 / across, across, down);
+                assert_eq!(large.len(), full.len());
+                full.iter().zip(large).map(|(a, b)| (a - b).powi(2)).sum()
+            };
+            let plain = average(&full, 32, across, down);
+            assert!(error(&shrink(&full, 32, across, down)) < error(&plain));
+        }
+        assert_eq!(shrink(&[7.0; 64], 8, 2, 2), [7.0; 16]);
     }
 }

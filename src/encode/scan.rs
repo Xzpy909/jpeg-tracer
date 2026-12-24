@@ -2,7 +2,7 @@
 
 use super::bits::BitWriter;
 use super::huffman::{Histogram, HuffmanTable};
-use crate::frame::Frame;
+use crate::frame::{Component, Frame};
 use crate::tables::ZIGZAG;
 
 /// What a scan holds.
@@ -19,6 +19,12 @@ pub struct Scan {
     pub low: u32,
 }
 
+/// Slot of the Huffman tables for a component: chroma shares 1, everything else
+/// uses 0.
+pub fn huffman_slot(component: &Component) -> usize {
+    component.quant_index.min(1)
+}
+
 /// Kinds of Huffman table, as numbered in files.
 #[derive(Clone, Copy)]
 pub enum Class {
@@ -28,9 +34,6 @@ pub enum Class {
 
 /// Receives the symbols and bits of a scan. The first pass counts them, the
 /// second writes them.
-///
-/// Components use the Huffman table slot with the number of their quantization
-/// table: 1 for chroma, 0 for everything else.
 pub trait Sink {
     fn symbol(&mut self, class: Class, slot: usize, symbol: u8);
     /// Writes the lowest `count` bits of `bits`, at most 16, whatever is above
@@ -139,7 +142,7 @@ pub fn code_scan(frame: &Frame, scan: &Scan, restart_interval: usize, sink: &mut
     let mut predictions = [0i32; 4];
     let mut band = EndOfBand::default();
     // Only scans of one component have such runs.
-    let band_slot = frame.components[scan.components[0]].quant_index;
+    let band_slot = huffman_slot(&frame.components[scan.components[0]]);
 
     for mcu in 0..mcus_x * mcus_y {
         if restart_interval > 0 && mcu > 0 && mcu % restart_interval == 0 {
@@ -155,7 +158,7 @@ pub fn code_scan(frame: &Frame, scan: &Scan, restart_interval: usize, sink: &mut
             } else {
                 (component.h, component.v)
             };
-            let slot = component.quant_index;
+            let slot = huffman_slot(component);
             for y in mcu_y * v..(mcu_y + 1) * v {
                 for x in mcu_x * h..(mcu_x + 1) * h {
                     let block = &component.coefs[y * component.blocks_x + x];

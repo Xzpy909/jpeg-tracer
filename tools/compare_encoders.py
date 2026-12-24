@@ -2,8 +2,8 @@
 
 Encodes every image of a folder at several settings and finds, by
 interpolation, how large each encoder's file is at the same score. Prints the
-size relative to libjpeg-turbo with the same chroma subsampling: 0.90 means
-10 % smaller. All files are decoded with libjpeg-turbo.
+size relative to Jpegli with the same chroma subsampling: 0.90 means 10 %
+smaller. All files are decoded with libjpeg-turbo.
 
 Needs Pillow, NumPy, cjpeg from libjpeg-turbo, and a build of Jpegli
 (https://github.com/google/jpegli) with this repository's tools/metrics.cc:
@@ -33,7 +33,7 @@ import numpy as np
 from PIL import Image
 
 ROOT = pathlib.Path(__file__).parent.parent
-QUALITIES = (30, 45, 60, 72, 80, 86, 91, 95, 98)
+QUALITIES = (12, 30, 45, 60, 72, 80, 86, 91, 95, 98)
 SAMPLINGS = {"420": "2x2", "444": "1x1"}
 # Metric, column in the output of `metrics`, sign that makes larger better, and
 # the scores to compare at, from low to high quality.
@@ -108,7 +108,7 @@ def main(folder, jpegli):
                 ratios = []
                 for curves in images:
                     size = size_at(curves[name], column, sign, target)
-                    base = size_at(curves["libjpeg-turbo", name[1]], column, sign, target)
+                    base = size_at(curves["Jpegli", name[1]], column, sign, target)
                     if size and base:
                         ratios.append(size / base)
                 # The number of images that reach the score, if not all do.
