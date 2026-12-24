@@ -14,7 +14,7 @@ pub struct Scan {
     pub start: usize,
     pub end: usize,
     /// Successive approximation: bit position of the previous scan (0 if this
-    /// is the first) and of this one.
+    /// is the first) and of this one. DC is always sent at once.
     pub high: u32,
     pub low: u32,
 }
@@ -42,17 +42,35 @@ pub trait Sink {
     fn restart(&mut self, number: u8);
 }
 
-/// Counts symbols, by class and slot.
-pub struct Counter(pub [[Histogram; 2]; 2]);
+/// Counts what a scan will take.
+pub struct Counter {
+    /// By class and slot.
+    pub symbols: [[Histogram; 2]; 2],
+    /// Bits apart from the symbols.
+    pub bits: u64,
+}
+
+impl Counter {
+    pub fn new() -> Self {
+        Counter {
+            symbols: [[[0; 256]; 2]; 2],
+            bits: 0,
+        }
+    }
+}
 
 impl Sink for Counter {
     #[inline]
     fn symbol(&mut self, class: Class, slot: usize, symbol: u8) {
-        self.0[class as usize][slot][usize::from(symbol)] += 1;
+        self.symbols[class as usize][slot][usize::from(symbol)] += 1;
     }
     #[inline]
-    fn bits(&mut self, _: u32, _: u32) {}
-    fn restart(&mut self, _: u8) {}
+    fn bits(&mut self, _: u32, count: u32) {
+        self.bits += u64::from(count);
+    }
+    fn restart(&mut self, _: u8) {
+        self.bits += 16;
+    }
 }
 
 /// Writes with one table for each class and slot in use.
@@ -162,16 +180,11 @@ pub fn code_scan(frame: &Frame, scan: &Scan, restart_interval: usize, sink: &mut
             for y in mcu_y * v..(mcu_y + 1) * v {
                 for x in mcu_x * h..(mcu_x + 1) * h {
                     let block = &component.coefs[y * component.blocks_x + x];
-                    let prediction = &mut predictions[index];
-                    if !frame.progressive {
-                        code_dc(i32::from(block[0]), prediction, slot, sink);
-                        code_ac(block, slot, sink);
-                    } else if scan.start == 0 {
-                        let value = i32::from(block[0]) >> scan.low;
-                        if scan.high == 0 {
-                            code_dc(value, prediction, slot, sink);
-                        } else {
-                            sink.bits(value as u32, 1);
+                    if scan.start == 0 {
+                        let value = i32::from(block[0]);
+                        code_dc(value, &mut predictions[index], slot, sink);
+                        if scan.end > 0 {
+                            code_ac(block, slot, sink);
                         }
                     } else if scan.high == 0 {
                         code_ac_first(block, scan, slot, &mut band, sink);

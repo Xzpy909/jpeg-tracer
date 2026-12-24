@@ -5,6 +5,7 @@ mod bits;
 mod fdct;
 mod huffman;
 mod levels;
+mod plan;
 mod planes;
 mod quant;
 mod scan;
@@ -14,10 +15,8 @@ use crate::error::EncodeError;
 use crate::frame::{Component, Frame};
 use crate::tables::ZIGZAG;
 use crate::PixelFormat;
-use bits::BitWriter;
-use huffman::HuffmanTable;
+use plan::plan;
 use quant::{strength, Kind, Quantizer};
-use scan::{code_scan, huffman_slot, scan_size, Class, Counter, Scan, Writer};
 
 /// Longest content of a marker segment. Its length field counts itself.
 const MAX_SEGMENT: usize = 65533;
@@ -179,8 +178,8 @@ impl<'a> Encoder<'a> {
         planes::fill_frame(&mut frame, &quantizers, pixels, model, invert);
         write_frame_header(&mut out, &frame);
         let mut restart_interval = 0;
-        for scan in scans(&frame) {
-            self.write_scan(&mut out, &frame, &scan, &mut restart_interval);
+        for scan in plan(&frame, self.restart_rows) {
+            scan.write(&mut out, &frame, &mut restart_interval);
         }
         out.extend([0xFF, 0xD9]);
         Ok(out)
@@ -269,63 +268,6 @@ impl<'a> Encoder<'a> {
         frame.allocate();
         (frame, quantizers)
     }
-
-    /// Writes a scan with Huffman tables of its own. `restart_interval` is the
-    /// one in force.
-    fn write_scan(
-        &self,
-        out: &mut Vec<u8>,
-        frame: &Frame,
-        scan: &Scan,
-        restart_interval: &mut usize,
-    ) {
-        // As many whole rows as the 16-bit field can hold.
-        let row = scan_size(frame, scan).0;
-        let interval = usize::from(self.restart_rows).min(65535 / row) * row;
-        if interval != *restart_interval {
-            write_segment(out, 0xDD, &[&(interval as u16).to_be_bytes()]);
-            *restart_interval = interval;
-        }
-
-        let mut counter = Counter([[[0; 256]; 2]; 2]);
-        code_scan(frame, scan, interval, &mut counter);
-        let tables = counter.0.each_ref().map(|slots| {
-            slots.each_ref().map(|histogram| {
-                let used = histogram.iter().any(|&n| n > 0);
-                used.then(|| HuffmanTable::new(histogram))
-            })
-        });
-        for (class, slots) in tables.iter().enumerate() {
-            for (slot, table) in slots.iter().enumerate() {
-                if let Some(table) = table {
-                    let head = [(class << 4 | slot) as u8];
-                    write_segment(out, 0xC4, &[&head, &table.counts, &table.symbols]);
-                }
-            }
-        }
-
-        let mut header = vec![scan.components.len() as u8];
-        for &index in &scan.components {
-            let slot = huffman_slot(&frame.components[index]) as u8;
-            // Tables that a scan does not use are given as 0.
-            let slot_of = |class: Class| match tables[class as usize][usize::from(slot)] {
-                Some(_) => slot,
-                None => 0,
-            };
-            header.push(frame.components[index].id);
-            header.push(slot_of(Class::Dc) << 4 | slot_of(Class::Ac));
-        }
-        header.extend([scan.start as u8, scan.end as u8]);
-        header.push((scan.high << 4 | scan.low) as u8);
-        write_segment(out, 0xDA, &[&header]);
-
-        let mut writer = Writer {
-            tables: &tables,
-            out: BitWriter::new(out),
-        };
-        code_scan(frame, scan, interval, &mut writer);
-        writer.out.align();
-    }
 }
 
 fn write_segment(out: &mut Vec<u8>, code: u8, parts: &[&[u8]]) {
@@ -356,44 +298,4 @@ fn write_frame_header(out: &mut Vec<u8>, frame: &Frame) {
     }
     let code = if frame.progressive { 0xC2 } else { 0xC0 };
     write_segment(out, code, &[&header]);
-}
-
-/// The scans to write, in order.
-///
-/// The progressive order gave the smallest files, or nearly, among about 25
-/// that were tried on photos at several qualities. The lowest frequencies of
-/// luma come early and complete, the last bits of the rest come at the end.
-fn scans(frame: &Frame) -> Vec<Scan> {
-    let all: Vec<usize> = (0..frame.components.len()).collect();
-    let (luma, chroma): (Vec<usize>, Vec<usize>) = all
-        .iter()
-        .partition(|&&index| frame.components[index].quant_index == 0);
-    // Components, first and last coefficient, previous and new bit position.
-    let steps: &[(&[usize], usize, usize, u32, u32)] = if frame.progressive {
-        &[
-            (&all, 0, 0, 0, 1),
-            (&luma, 1, 2, 0, 0),
-            (&chroma, 1, 63, 0, 1),
-            (&luma, 3, 63, 0, 2),
-            (&luma, 3, 63, 2, 1),
-            (&all, 0, 0, 1, 0),
-            (&chroma, 1, 63, 1, 0),
-            (&luma, 3, 63, 1, 0),
-        ]
-    } else {
-        &[(&all, 0, 63, 0, 0)]
-    };
-    let mut scans = Vec::new();
-    for &(components, start, end, high, low) in steps {
-        // Progressive scans of AC values have one component each.
-        let together = if start == 0 { all.len() } else { 1 };
-        scans.extend(components.chunks(together).map(|components| Scan {
-            components: components.to_vec(),
-            start,
-            end,
-            high,
-            low,
-        }));
-    }
-    scans
 }

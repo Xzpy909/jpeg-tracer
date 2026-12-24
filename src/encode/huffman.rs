@@ -45,6 +45,12 @@ impl HuffmanTable {
         debug_assert!(length > 0, "symbol {symbol} was not counted");
         (u32::from(code), u32::from(length))
     }
+
+    /// Bits that all symbols of the histogram take.
+    pub fn size_of(&self, histogram: &Histogram) -> u64 {
+        let lengths = self.codes.iter().map(|&(_, length)| u64::from(length));
+        lengths.zip(histogram).map(|(length, n)| length * n).sum()
+    }
 }
 
 /// Symbol that takes the code of only ones, which files must not use.
