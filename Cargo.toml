@@ -1,0 +1,17 @@
+[package]
+name = "jpeg-tracer"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.80"
+description = "A JPEG codec in safe Rust with no dependencies"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Xzpy909/jpeg-tracer"
+keywords = ["jpeg", "codec", "image"]
+categories = ["multimedia::images"]
+exclude = ["/.github", "/tests", "/tools"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
