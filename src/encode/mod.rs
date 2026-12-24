@@ -4,17 +4,20 @@
 mod bits;
 mod fdct;
 mod huffman;
+mod levels;
 mod planes;
+mod quant;
 mod scan;
 
 use crate::color::ColorModel;
 use crate::error::EncodeError;
 use crate::frame::{Component, Frame};
-use crate::tables::{STANDARD_QUANT, ZIGZAG};
+use crate::tables::ZIGZAG;
 use crate::PixelFormat;
 use bits::BitWriter;
 use huffman::HuffmanTable;
-use scan::{code_scan, scan_size, Class, Counter, Scan, Writer};
+use quant::{strength, Kind, Quantizer};
+use scan::{code_scan, huffman_slot, scan_size, Class, Counter, Scan, Writer};
 
 /// Longest content of a marker segment. Its length field counts itself.
 const MAX_SEGMENT: usize = 65533;
@@ -88,7 +91,8 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// Quality from 1 to 100, on the scale of libjpeg. The default is 85.
+    /// Quality from 1 to 100. The numbers mean about the same as those of
+    /// libjpeg. The default is 85.
     pub fn quality(mut self, quality: u8) -> Self {
         self.quality = quality.clamp(1, 100);
         self
@@ -170,9 +174,9 @@ impl<'a> Encoder<'a> {
             PixelFormat::Rgb8 => ColorModel::YCbCr,
             PixelFormat::Cmyk8 => ColorModel::Cmyk,
         };
-        let mut frame = self.frame(model);
+        let (mut frame, quantizers) = self.frame(model);
         let invert = model == ColorModel::Cmyk && !self.inverted_cmyk;
-        planes::fill_frame(&mut frame, pixels, model, invert);
+        planes::fill_frame(&mut frame, &quantizers, pixels, model, invert);
         write_frame_header(&mut out, &frame);
         let mut restart_interval = 0;
         for scan in scans(&frame) {
@@ -211,8 +215,8 @@ impl<'a> Encoder<'a> {
         Ok(())
     }
 
-    /// The frame with empty coefficients.
-    fn frame(&self, model: ColorModel) -> Frame {
+    /// The frame with empty coefficients, and what to quantize them with.
+    fn frame(&self, model: ColorModel) -> (Frame, Vec<Quantizer>) {
         let factors = match model {
             ColorModel::YCbCr => {
                 let default = if self.quality < 90 {
@@ -224,17 +228,27 @@ impl<'a> Encoder<'a> {
             }
             _ => (1, 1),
         };
-        let components: Vec<Component> = (0..self.format.bytes_per_pixel())
-            .map(|index| {
-                let chroma = model == ColorModel::YCbCr && index > 0;
+        let kinds: &[Kind] = match model {
+            ColorModel::YCbCr => &[Kind::Luma, Kind::Cb, Kind::Cr],
+            _ => &[Kind::Luma; 4][..self.format.bytes_per_pixel()],
+        };
+        let strength = strength(self.quality);
+        let quantizers: Vec<Quantizer> = kinds
+            .iter()
+            .map(|&kind| Quantizer::new(kind, strength, factors != (1, 1)))
+            .collect();
+        let components = kinds
+            .iter()
+            .zip(&quantizers)
+            .enumerate()
+            .map(|(index, (&kind, quantizer))| {
                 let (h, v) = if index == 0 { factors } else { (1, 1) };
-                let quant_index = usize::from(chroma);
                 Component {
                     id: index as u8 + 1,
                     h,
                     v,
-                    quant_index,
-                    quant: Some(quant_table(quant_index, self.quality)),
+                    quant_index: kind as usize,
+                    quant: Some(quantizer.table),
                     width: 0,
                     height: 0,
                     blocks_x: 0,
@@ -253,7 +267,7 @@ impl<'a> Encoder<'a> {
             components,
         };
         frame.allocate();
-        frame
+        (frame, quantizers)
     }
 
     /// Writes a scan with Huffman tables of its own. `restart_interval` is the
@@ -292,7 +306,7 @@ impl<'a> Encoder<'a> {
 
         let mut header = vec![scan.components.len() as u8];
         for &index in &scan.components {
-            let slot = frame.components[index].quant_index as u8;
+            let slot = huffman_slot(&frame.components[index]) as u8;
             // Tables that a scan does not use are given as 0.
             let slot_of = |class: Class| match tables[class as usize][usize::from(slot)] {
                 Some(_) => slot,
@@ -326,7 +340,7 @@ fn write_segment(out: &mut Vec<u8>, code: u8, parts: &[&[u8]]) {
 
 /// Writes the quantization tables and the frame header.
 fn write_frame_header(out: &mut Vec<u8>, frame: &Frame) {
-    for slot in 0..2 {
+    for slot in 0..3 {
         let user = frame.components.iter().find(|c| c.quant_index == slot);
         if let Some(quant) = user.and_then(|c| c.quant) {
             let values = ZIGZAG.map(|natural| quant[usize::from(natural)] as u8);
@@ -342,21 +356,6 @@ fn write_frame_header(out: &mut Vec<u8>, frame: &Frame) {
     }
     let code = if frame.progressive { 0xC2 } else { 0xC0 };
     write_segment(out, code, &[&header]);
-}
-
-/// The typical table of T.81 for luma (0) or chroma (1), scaled the way
-/// libjpeg does, so that quality numbers mean the same.
-fn quant_table(index: usize, quality: u8) -> [u16; 64] {
-    let quality = u32::from(quality);
-    let percent = if quality < 50 {
-        5000 / quality
-    } else {
-        200 - 2 * quality
-    };
-    STANDARD_QUANT[index].map(|step| {
-        // 255 is the limit of baseline files.
-        ((u32::from(step) * percent + 50) / 100).clamp(1, 255) as u16
-    })
 }
 
 /// The scans to write, in order.

@@ -46,26 +46,36 @@ the image size.
   quality 90 and 4:4:4 from there on
 - Restart markers, ICC profile and Exif data
 
-Quality runs from 1 to 100 on the scale of libjpeg, with the same quantization
-tables. Colors and the DCT are computed in floating point and rounded only
-once.
+Quality runs from 1 to 100, and the numbers mean about the same as those of
+libjpeg. Colors and the DCT are computed in floating point and rounded only
+once. The quantization tables are made for modern quality measures. Each
+coefficient is chosen by weighing its error against the bits it takes, and
+busy parts of the image may lose more than smooth ones.
 
 ## How good its files are
 
-File size at the same score, relative to libjpeg-turbo (progressive) with the
-same subsampling. Less is better. Averages over 12 photos scaled down to about
-0.8 megapixels, each over those photos that reach the score:
+File size at the same score, relative to [Jpegli](https://github.com/google/jpegli)
+with the same subsampling. Less is better. Averages over 40 pieces of 448x448
+pixels from scaled-down photos that were not used to adjust the encoder:
 
 | SSIMULACRA 2 score | 60 | 70 | 80 | 85 | 90 |
 |---|---|---|---|---|---|
-| jpeg-tracer 4:2:0 | 0.99 | 0.98 | 0.99 | 1.00 | 1.01 |
-| Jpegli 4:2:0 | 0.77 | 0.81 | 0.84 | 0.85 | 0.87 |
-| jpeg-tracer 4:4:4 | 0.99 | 0.99 | 0.99 | 1.00 | 1.01 |
-| Jpegli 4:4:4 | 0.73 | 0.78 | 0.81 | 0.86 | 0.96 |
+| jpeg-tracer 4:2:0 | 0.97 | 0.96 | 0.95 | 0.95 | 0.91 |
+| libjpeg-turbo 4:2:0 | 1.21 | 1.16 | 1.11 | 1.09 | 1.10 |
+| jpeg-tracer 4:4:4 | 0.97 | 0.97 | 0.97 | 0.98 | 0.96 |
+| libjpeg-turbo 4:4:4 | 1.21 | 1.19 | 1.15 | 1.11 | 1.06 |
 
-So the encoder is level with libjpeg-turbo, and Jpegli is still clearly ahead.
-Butteraugli gives the same picture. `tools/compare_encoders.py` repeats the
-measurement on your own images.
+| Butteraugli distance (3-norm) | 2.0 | 1.5 | 1.0 | 0.7 | 0.5 |
+|---|---|---|---|---|---|
+| jpeg-tracer 4:2:0 | 0.98 | 0.98 | 0.96 | 0.98 | 0.96 |
+| libjpeg-turbo 4:2:0 | 1.12 | 1.15 | 1.16 | 1.15 | 1.11 |
+| jpeg-tracer 4:4:4 | 1.00 | 0.99 | 1.00 | 1.01 | 0.98 |
+| libjpeg-turbo 4:4:4 | 1.20 | 1.24 | 1.30 | 1.31 | 1.28 |
+
+It depends on the photo. On another set of 12 whole photos, with more strong
+colors and blurred backgrounds, the files are 0 to 5 % smaller than those of
+Jpegli in SSIMULACRA 2, but up to 7 % larger in Butteraugli.
+`tools/compare_encoders.py` repeats the measurement on your own images.
 
 ## How exact the decoder is
 
@@ -96,7 +106,8 @@ T.871. Gain maps follow Google's Ultra HDR 1.1 description, Apple's article on
 its HDR effect, and the layout of ISO 21496-1 metadata as Skia reads it. No
 code was copied from other codecs. The precision of the inverse DCT and the
 rounding of the chroma interpolation were chosen to give the same results as
-libjpeg-turbo.
+libjpeg-turbo. The numbers behind the encoder's quantization were found by an
+automatic search against SSIMULACRA 2 and Butteraugli.
 
 ## License
 
