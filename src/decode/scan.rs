@@ -2,9 +2,9 @@
 //! and G.2).
 
 use super::bits::{BitReader, Restart};
-use super::frame::Frame;
 use super::huffman::HuffmanTable;
 use crate::error::Error;
+use crate::frame::Frame;
 use crate::tables::ZIGZAG;
 
 /// One component's part in a scan.

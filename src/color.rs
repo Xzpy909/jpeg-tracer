@@ -1,5 +1,5 @@
-//! Color conversion with the equations of JFIF (ITU-T T.871), in 16-bit fixed
-//! point.
+//! Color conversion with the equations of JFIF (ITU-T T.871): in 16-bit fixed
+//! point for decoding, in floating point for encoding.
 
 /// How the components of a file are to be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,6 +23,14 @@ fn ycc_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     let g = y + ((-22554 * cb - 46802 * cr + HALF) >> 16);
     let b = y + ((116130 * cb + HALF) >> 16);
     [r, g, b].map(|v| v.clamp(0, 255) as u8)
+}
+
+/// RGB to YCbCr with all three centered on zero, not rounded.
+#[inline]
+pub fn rgb_to_ycc([r, g, b]: [u8; 3]) -> [f32; 3] {
+    let [r, g, b] = [r, g, b].map(f32::from);
+    let y = 0.299 * r + 0.587 * g + 0.114 * b;
+    [y - 128.0, (b - y) / 1.772, (r - y) / 1.402]
 }
 
 /// Combines one row of each component into interleaved pixels.
@@ -62,6 +70,17 @@ pub fn cmyk_to_rgb(cmyk: [u8; 4], inverted: bool) -> [u8; 3] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn colors_survive_a_round_trip() {
+        for i in 0..1 << 12 {
+            let rgb = [i >> 8, i >> 4 & 15, i & 15].map(|v| (v * 17) as u8);
+            let [y, cb, cr] = rgb_to_ycc(rgb).map(|v| (v + 128.0).round() as u8);
+            for (got, want) in ycc_to_rgb(y, cb, cr).into_iter().zip(rgb) {
+                assert!(got.abs_diff(want) <= 2, "{rgb:?}");
+            }
+        }
+    }
 
     #[test]
     fn known_colors() {

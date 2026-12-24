@@ -1,7 +1,8 @@
-//! A JPEG decoder in safe Rust with no dependencies, written from ITU-T T.81.
+//! A JPEG codec in safe Rust with no dependencies, written from ITU-T T.81.
 //!
-//! It reads baseline, extended sequential and progressive Huffman-coded files
-//! with 8 bits per sample: grayscale, YCbCr, RGB, CMYK and YCCK.
+//! The decoder reads baseline, extended sequential and progressive
+//! Huffman-coded files with 8 bits per sample: grayscale, YCbCr, RGB, CMYK and
+//! YCCK.
 //!
 //! ```no_run
 //! let bytes = std::fs::read("photo.jpg")?;
@@ -10,6 +11,9 @@
 //! let rgb: Vec<u8> = image.to_rgb8();
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! [`Encoder`] writes baseline and progressive files in grayscale, YCbCr and
+//! CMYK.
 //!
 //! # Damaged files
 //!
@@ -20,11 +24,14 @@
 
 mod color;
 mod decode;
+mod encode;
 mod error;
+mod frame;
 mod tables;
 
 pub use decode::{Decoder, Image, Info, PixelFormat};
-pub use error::Error;
+pub use encode::{Encoder, Subsampling};
+pub use error::{EncodeError, Error};
 
 /// Decodes a JPEG file with the default settings.
 ///

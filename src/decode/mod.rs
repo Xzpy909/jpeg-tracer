@@ -2,7 +2,6 @@
 //! steps together.
 
 mod bits;
-mod frame;
 mod huffman;
 mod idct;
 mod render;
@@ -11,9 +10,9 @@ mod upsample;
 
 use crate::color::{cmyk_to_rgb, ColorModel};
 use crate::error::Error;
+use crate::frame::{Component, Frame};
 use crate::tables::{HuffmanSpec, STANDARD_AC, STANDARD_DC, ZIGZAG};
 use bits::find_marker;
-use frame::{Component, Frame};
 use huffman::HuffmanTable;
 use scan::{decode_scan, HuffmanTables, ScanComponent, ScanHeader};
 

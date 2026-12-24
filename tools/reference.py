@@ -7,6 +7,6 @@ def decode(path):
     """Returns (mode, size, pixels) with CMYK values as stored in the file."""
     with Image.open(path) as image:
         image.load()
-        if image.mode == "CMYK" and "adobe" in image.info:
-            image = ImageChops.invert(image)  # Pillow inverts these files.
+        if image.mode == "CMYK":
+            image = ImageChops.invert(image)  # Pillow inverts all of them.
         return image.mode, image.size, image.tobytes()
