@@ -20,9 +20,11 @@ let jpeg = jpeg_tracer::Encoder::new(image.width, image.height, PixelFormat::Rgb
 - All chroma subsampling ratios
 - Restart markers, and files without Huffman tables (Motion JPEG frames)
 - ICC profile and Exif data, returned as they are
+- The gain map of HDR photos and its settings, from Android phones (Ultra HDR,
+  ISO 21496-1) and iPhones, with `Decoder::gain_map`
 
 It does not read arithmetic-coded, lossless, hierarchical or 12-bit files. It
-does not apply color profiles or the Exif orientation.
+does not apply gain maps, color profiles or the Exif orientation.
 
 Damaged files decode as far as possible, and `Image::damage` says what was
 wrong. `Decoder::strict` makes damage an error. `Decoder::max_pixels` limits
@@ -83,9 +85,11 @@ renderer can be added next to the 8-bit one. The steps are tracked as
 ## Sources
 
 Written from the specification, ITU-T T.81, with the color equations of ITU-T
-T.871. No code was copied from other codecs. The precision of the inverse
-DCT and the rounding of the chroma interpolation were chosen to give the same
-results as libjpeg-turbo.
+T.871. Gain maps follow Google's Ultra HDR 1.1 description, Apple's article on
+its HDR effect, and the layout of ISO 21496-1 metadata as Skia reads it. No
+code was copied from other codecs. The precision of the inverse DCT and the
+rounding of the chroma interpolation were chosen to give the same results as
+libjpeg-turbo.
 
 ## License
 

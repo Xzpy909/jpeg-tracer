@@ -15,6 +15,12 @@
 //! [`Encoder`] writes baseline and progressive files in grayscale, YCbCr and
 //! CMYK.
 //!
+//! # HDR photos
+//!
+//! Phones store HDR photos as a normal photo plus a gain map.
+//! [`Decoder::gain_map`] returns the map and its settings. Applying it is up to
+//! the caller.
+//!
 //! # Damaged files
 //!
 //! A truncated or corrupt file still gives an image whenever its header is
@@ -29,7 +35,7 @@ mod error;
 mod frame;
 mod tables;
 
-pub use decode::{Decoder, Image, Info, PixelFormat};
+pub use decode::{Decoder, GainMap, GainMapMetadata, Image, Info, IsoGainMap, PixelFormat};
 pub use encode::{Encoder, Subsampling};
 pub use error::{EncodeError, Error};
 
