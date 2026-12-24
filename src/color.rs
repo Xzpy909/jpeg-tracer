@@ -33,6 +33,33 @@ pub fn rgb_to_ycc([r, g, b]: [u8; 3]) -> [f32; 3] {
     [y - 128.0, (b - y) / 1.772, (r - y) / 1.402]
 }
 
+/// Like [`convert_row`], for samples on a scale of 0 to 255 that are neither
+/// rounded nor clamped.
+pub fn convert_row_f32(model: ColorModel, rows: &[Vec<f32>], out: &mut [f32]) {
+    for (i, row) in rows.iter().enumerate() {
+        for (out, &sample) in out.chunks_exact_mut(rows.len()).zip(row) {
+            out[i] = sample;
+        }
+    }
+    if matches!(model, ColorModel::YCbCr | ColorModel::Ycck) {
+        for pixel in out.chunks_exact_mut(rows.len()) {
+            let (y, cb, cr) = (pixel[0], pixel[1] - 128.0, pixel[2] - 128.0);
+            // The reverse of `rgb_to_ycc`.
+            let r = y + 1.402 * cr;
+            let b = y + 1.772 * cb;
+            let g = (y - 0.299 * r - 0.114 * b) / 0.587;
+            pixel[..3].copy_from_slice(&[r, g, b]);
+        }
+    }
+    if model == ColorModel::Ycck {
+        for pixel in out.chunks_exact_mut(4) {
+            for value in &mut pixel[..3] {
+                *value = 255.0 - *value;
+            }
+        }
+    }
+}
+
 /// Combines one row of each component into interleaved pixels.
 pub fn convert_row(model: ColorModel, rows: &[Vec<u8>], out: &mut [u8]) {
     match model {
@@ -60,11 +87,11 @@ pub fn convert_row(model: ColorModel, rows: &[Vec<u8>], out: &mut [u8]) {
     }
 }
 
-/// Plain CMYK to RGB without a color profile. In an `inverted` file 255 means
-/// no ink.
-pub fn cmyk_to_rgb(cmyk: [u8; 4], inverted: bool) -> [u8; 3] {
-    let light = cmyk.map(|v| u32::from(if inverted { v } else { 255 - v }));
-    [0, 1, 2].map(|i| ((light[i] * light[3] + 127) / 255) as u8)
+/// Plain CMYK to RGB without a color profile, for values up to `max`, which is
+/// at most 65535. In an `inverted` file `max` means no ink.
+pub fn cmyk_to_rgb(cmyk: [u32; 4], max: u32, inverted: bool) -> [u32; 3] {
+    let light = cmyk.map(|v| if inverted { v } else { max - v });
+    [0, 1, 2].map(|i| (light[i] * light[3] + max / 2) / max)
 }
 
 #[cfg(test)]
@@ -87,8 +114,9 @@ mod tests {
         assert_eq!(ycc_to_rgb(128, 128, 128), [128; 3]);
         assert_eq!(ycc_to_rgb(76, 85, 255), [254, 0, 0]);
         assert_eq!(ycc_to_rgb(255, 0, 0), [76, 255, 28]);
-        assert_eq!(cmyk_to_rgb([0, 0, 0, 0], false), [255; 3]);
-        assert_eq!(cmyk_to_rgb([0, 0, 0, 0], true), [0; 3]);
-        assert_eq!(cmyk_to_rgb([255, 0, 0, 0], false), [0, 255, 255]);
+        assert_eq!(cmyk_to_rgb([0, 0, 0, 0], 255, false), [255; 3]);
+        assert_eq!(cmyk_to_rgb([0, 0, 0, 0], 255, true), [0; 3]);
+        assert_eq!(cmyk_to_rgb([255, 0, 0, 0], 255, false), [0, 255, 255]);
+        assert_eq!(cmyk_to_rgb([65535; 4], 65535, true), [65535; 3]);
     }
 }

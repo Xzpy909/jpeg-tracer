@@ -1,10 +1,12 @@
-//! Inverse DCT (T.81, A.3.3).
+//! Inverse DCT (T.81, A.3.3), in integers for output like that of libjpeg-turbo
+//! and in floating point for precise output.
 //!
-//! Integer version of the factorization by Loeffler, Ligtenberg and Moschytz
-//! ("Practical fast 1-D DCT algorithms with 11 multiplications", 1989). The
-//! constants have 13 fractional bits and the first pass keeps 2 extra bits.
-//! libjpeg's accurate integer method uses the same precision, which is what
-//! makes the pixels comparable exactly.
+//! The first uses the factorization with 11 multiplications per dimension that
+//! was published at ICASSP 1989. The constants have 13 fractional bits and the
+//! first pass keeps 2 extra bits. libjpeg's accurate integer method uses the
+//! same precision, which is what makes the pixels comparable exactly.
+
+use crate::tables::{C1, C2, C3, C5, C6, C7};
 
 const FRACTION_BITS: u32 = 13;
 const PASS1_BITS: u32 = 2;
@@ -99,6 +101,47 @@ fn idct_1d(s: [i32; 8]) -> [i32; 8] {
     ]
 }
 
+/// Turns dequantized coefficients in natural order into samples centered on
+/// zero.
+pub fn idct_block_f32(block: &mut [[f32; 8]; 8]) {
+    // Rows, then columns. Each pass scales up by sqrt(8).
+    for row in block.iter_mut() {
+        *row = row.map(|v| v / 8.0);
+    }
+    for _ in 0..2 {
+        let rows = block.map(idct_1d_f32);
+        *block = std::array::from_fn(|y| std::array::from_fn(|x| rows[x][y]));
+    }
+}
+
+/// One-dimensional transform, scaled up by `sqrt(8)`. The reverse of the one in
+/// `encode::fdct`.
+#[inline]
+fn idct_1d_f32(s: [f32; 8]) -> [f32; 8] {
+    let (sum, difference) = (s[0] + s[4], s[0] - s[4]);
+    let outer = C2 * s[2] + C6 * s[6];
+    let inner = C6 * s[2] - C2 * s[6];
+    let even = [
+        sum + outer,
+        difference + inner,
+        difference - inner,
+        sum - outer,
+    ];
+    let odd = [
+        C1 * s[1] + C3 * s[3] + C5 * s[5] + C7 * s[7],
+        C3 * s[1] - C7 * s[3] - C1 * s[5] - C5 * s[7],
+        C5 * s[1] - C1 * s[3] + C7 * s[5] + C3 * s[7],
+        C7 * s[1] - C5 * s[3] + C3 * s[5] - C1 * s[7],
+    ];
+    std::array::from_fn(|i| {
+        if i < 4 {
+            even[i] + odd[i]
+        } else {
+            even[7 - i] - odd[7 - i]
+        }
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +180,12 @@ mod tests {
             }
             let mut out = [0u8; 64];
             idct_block(&coefs, &[1; 64], &mut out, 8);
+            let mut precise =
+                std::array::from_fn(|y| std::array::from_fn(|x| f32::from(coefs[y * 8 + x])));
+            idct_block_f32(&mut precise);
+            for (&got, want) in precise.iter().flatten().zip(reference(&coefs)) {
+                assert!((f64::from(got) - want).abs() < 0.001, "{got} {want}");
+            }
             for (&got, want) in out.iter().zip(reference(&coefs)) {
                 let want = (want + 128.0).clamp(0.0, 255.0);
                 assert!((f64::from(got) - want).abs() < 0.6, "{got} {want}");

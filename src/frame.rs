@@ -23,8 +23,8 @@ pub struct Component {
 
 /// A frame header (T.81, B.2.2) and the coefficients of the whole image.
 ///
-/// How a decoded frame becomes pixels is up to `decode::render`, which leaves
-/// room for renderers of higher precision.
+/// `decode::render` turns a decoded frame into the pixels of libjpeg-turbo,
+/// `decode::precise` into more exact ones.
 pub struct Frame {
     pub progressive: bool,
     pub width: usize,

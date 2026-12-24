@@ -1,13 +1,13 @@
-//! Turns the coefficients of a frame into 8-bit pixels.
+//! Turns the coefficients of a frame into 8-bit pixels, the same ones as
+//! libjpeg-turbo.
 
 use super::idct::idct_block;
 use super::upsample::Plane;
 use crate::color::{convert_row, ColorModel};
 use crate::frame::{Component, Frame};
 
-/// Runs the inverse DCT over a component. Returns the samples and the number
-/// of samples from one row to the next.
-fn component_samples(component: &Component) -> (Vec<u8>, usize) {
+/// Runs the inverse DCT over a component.
+fn component_samples(component: &Component) -> Vec<u8> {
     let stride = component.blocks_x * 8;
     let mut samples = vec![128; component.coefs.len() * 64];
     // No table means no scan had this component, so it stays gray.
@@ -19,7 +19,7 @@ fn component_samples(component: &Component) -> (Vec<u8>, usize) {
             }
         }
     }
-    (samples, stride)
+    samples
 }
 
 /// Returns the interleaved pixels of the image.
@@ -29,20 +29,11 @@ pub fn render(mut frame: Frame, model: ColorModel) -> Vec<u8> {
         decoded.push(component_samples(component));
         component.coefs = Vec::new();
     }
-    let planes: Vec<Plane> = frame
+    let planes: Vec<_> = frame
         .components
         .iter()
         .zip(&decoded)
-        .map(|(c, (samples, stride))| Plane {
-            samples,
-            stride: *stride,
-            width: c.width,
-            height: c.height,
-            h: c.h,
-            v: c.v,
-            h_max: frame.h_max,
-            v_max: frame.v_max,
-        })
+        .map(|(component, samples)| Plane::new(&frame, component, samples))
         .collect();
 
     let row_bytes = frame.width * planes.len();

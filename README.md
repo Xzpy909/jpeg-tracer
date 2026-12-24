@@ -15,6 +15,9 @@ let image = jpeg_tracer::decode(&bytes)?;
 println!("{}x{} {:?}", image.width, image.height, image.format);
 let rgb: Vec<u8> = image.to_rgb8();
 
+// Closer to the original image, with 16 bits per sample.
+let precise = jpeg_tracer::Decoder::new(&bytes).decode16()?;
+
 let jpeg = jpeg_tracer::Encoder::new(image.width, image.height, PixelFormat::Rgb8)
     .quality(85)
     .encode(&rgb)?;
@@ -85,8 +88,8 @@ four get a larger one at 4:4:4, the worst by 6 %, and one at 4:2:0.
 
 ## How exact the decoder is
 
-For undamaged files the pixels are meant to be identical to those of
-libjpeg-turbo with its default settings. `tests/fixtures` checks this on small
+`Decoder::decode` is meant to give the same pixels as libjpeg-turbo with its
+default settings for every undamaged file. `tests/fixtures` checks this on small
 generated files. To check it on your own photos:
 
 ```sh
@@ -94,15 +97,42 @@ pip install pillow numpy
 python3 tools/compare.py path/to/photos
 ```
 
+`Decoder::decode16` comes closer to the original image. It computes in floating
+point, estimates where in its rounding interval each coefficient was, and gives
+16 bits per sample. `Decoder::high_precision` does the same for 8-bit output.
+
+This is how much closer the results are to the original images than those of
+Jpegli's decoder at 16 bits. More is better, and negative means farther away.
+
+| PSNR in dB, at encoder quality | 30 | 50 | 70 | 80 | 90 | 97 |
+|---|---|---|---|---|---|---|
+| jpeg-tracer, 16 bits | +0.11 | +0.13 | +0.16 | +0.17 | +0.16 | +0.11 |
+| Jpegli, 8 bits | -0.04 | -0.03 | -0.03 | -0.09 | -0.11 | -0.24 |
+| jpeg-tracer, 8 bits, high precision | +0.06 | +0.10 | +0.12 | +0.08 | +0.05 | -0.14 |
+| jpeg-tracer, 8 bits, default | -0.03 | -0.07 | -0.16 | -0.22 | -0.38 | -0.87 |
+
+| SSIMULACRA 2 score | 30 | 50 | 70 | 80 | 90 | 97 |
+|---|---|---|---|---|---|---|
+| jpeg-tracer, 16 bits | +0.45 | +0.44 | +0.39 | +0.35 | +0.24 | +0.10 |
+| Jpegli, 8 bits | -0.28 | -0.32 | -0.34 | -0.36 | -0.26 | -0.18 |
+| jpeg-tracer, 8 bits, high precision | +0.14 | +0.09 | +0.01 | -0.05 | -0.05 | -0.09 |
+| jpeg-tracer, 8 bits, default | -0.16 | -0.48 | -1.06 | -1.17 | -1.26 | -1.08 |
+
+These are averages over 46 photos and drawings that were not used to choose the
+method, prepared like those above, each encoded by libjpeg-turbo, Jpegli and
+jpeg-tracer at 4:2:0 and 4:4:4. Single files differ: at 16 bits about one in
+sixteen has a lower PSNR than with Jpegli, by at most 0.11 dB. In Butteraugli
+the two are close, with a small lead for jpeg-tracer on average and a tie on
+4:4:4 files from libjpeg-turbo.
+
+`tools/compare_decoders.py` repeats the measurement on your own images.
+
 ## Goal
 
 Quality at least that of [Jpegli](https://github.com/google/jpegli): for
 the encoder, image quality at the same file size; for the decoder, the
-precision of its high-bit-depth output.
-
-The decoder keeps the coefficients of the whole image apart from the step that
-turns them into pixels (`src/decode/render.rs`), so that a more precise
-renderer can be added next to the 8-bit one. The steps are tracked as
+precision of its high-bit-depth output. Both are reached on average. What is
+left is tracked as
 [milestones](https://github.com/Xzpy909/jpeg-tracer/milestones).
 
 ## Sources
@@ -112,8 +142,10 @@ T.871. Gain maps follow Google's Ultra HDR 1.1 description, Apple's article on
 its HDR effect, and the layout of ISO 21496-1 metadata as Skia reads it. No
 code was copied from other codecs. The precision of the inverse DCT and the
 rounding of the chroma interpolation were chosen to give the same results as
-libjpeg-turbo. The numbers behind the encoder's quantization were found by an
-automatic search against SSIMULACRA 2 and Butteraugli.
+libjpeg-turbo. The estimate behind high precision builds on a paper about
+dequantization bias (doi:10.1109/ITCC.2000.844179). The numbers behind the
+encoder's quantization were found by an automatic search against SSIMULACRA 2
+and Butteraugli.
 
 ## License
 
