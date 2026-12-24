@@ -1,4 +1,5 @@
-//! The frame being decoded: its components and their coefficients.
+//! A frame: its components and their coefficients. The decoder fills one from a
+//! file, the encoder from pixels.
 
 /// One color component.
 pub struct Component {
@@ -8,8 +9,8 @@ pub struct Component {
     pub h: usize,
     pub v: usize,
     pub quant_index: usize,
-    /// Quantization table in natural order. Taken when the component's first
-    /// scan starts, because later tables may reuse the slot.
+    /// Quantization table in natural order. The decoder takes it when the
+    /// component's first scan starts, because later tables may reuse the slot.
     pub quant: Option<[u16; 64]>,
     /// Size in samples, without padding.
     pub width: usize,
@@ -20,10 +21,10 @@ pub struct Component {
     pub coefs: Vec<[i16; 64]>,
 }
 
-/// A frame header (T.81, B.2.2) and the data decoded so far.
+/// A frame header (T.81, B.2.2) and the coefficients of the whole image.
 ///
-/// Coefficients are kept for the whole image. How they become pixels is up to
-/// `render`, which leaves room for renderers of higher precision.
+/// How a decoded frame becomes pixels is up to `decode::render`, which leaves
+/// room for renderers of higher precision.
 pub struct Frame {
     pub progressive: bool,
     pub width: usize,

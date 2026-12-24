@@ -1,9 +1,9 @@
 //! Turns the coefficients of a frame into 8-bit pixels.
 
-use super::frame::{Component, Frame};
 use super::idct::idct_block;
 use super::upsample::Plane;
 use crate::color::{convert_row, ColorModel};
+use crate::frame::{Component, Frame};
 
 /// Runs the inverse DCT over a component. Returns the samples and the number
 /// of samples from one row to the next.
