@@ -33,7 +33,9 @@ import numpy as np
 from PIL import Image
 
 ROOT = pathlib.Path(__file__).parent.parent
-QUALITIES = (12, 30, 45, 60, 72, 80, 86, 91, 95, 98)
+# Many, because rounded quantization tables make some qualities better than their
+# neighbors: with half as many, results are off by up to 2 %.
+QUALITIES = (10, 20, 30, 38, 45, 52, 58, 64, 68, 72, 76, 80, 83, 86, 88, 90, 92, 94, 96, 98)
 SAMPLINGS = {"420": "2x2", "444": "1x1"}
 # Metric, column in the output of `metrics`, sign that makes larger better, and
 # the scores to compare at, from low to high quality.

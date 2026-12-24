@@ -40,7 +40,7 @@ the image size.
 ## What the encoder writes
 
 - Progressive (default) or baseline files, with Huffman tables made for each
-  scan
+  scan. Progressive files get the number of passes that makes them smallest
 - Grayscale, YCbCr from RGB, and CMYK
 - 4:4:4, 4:2:2, 4:4:0 and 4:2:0 chroma subsampling. The default is 4:2:0 below
   quality 90 and 4:4:4 from there on
@@ -55,26 +55,32 @@ busy parts of the image may lose more than smooth ones.
 ## How good its files are
 
 File size at the same score, relative to [Jpegli](https://github.com/google/jpegli)
-with the same subsampling. Less is better. Averages over 40 pieces of 448x448
-pixels from scaled-down photos that were not used to adjust the encoder:
+with the same subsampling. Less is better. These are averages over 60 photos
+that were not used to adjust the encoder. Each was scaled down to at most 1200
+pixels, and the middle 448x448 pixels were encoded.
 
 | SSIMULACRA 2 score | 60 | 70 | 80 | 85 | 90 |
 |---|---|---|---|---|---|
-| jpeg-tracer 4:2:0 | 0.97 | 0.96 | 0.95 | 0.95 | 0.91 |
-| libjpeg-turbo 4:2:0 | 1.21 | 1.16 | 1.11 | 1.09 | 1.10 |
-| jpeg-tracer 4:4:4 | 0.97 | 0.97 | 0.97 | 0.98 | 0.96 |
-| libjpeg-turbo 4:4:4 | 1.21 | 1.19 | 1.15 | 1.11 | 1.06 |
+| jpeg-tracer 4:2:0 | 0.92 | 0.93 | 0.93 | 0.91 | 0.90 |
+| libjpeg-turbo 4:2:0 | 1.18 | 1.15 | 1.12 | 1.10 | 1.10 |
+| jpeg-tracer 4:4:4 | 0.90 | 0.93 | 0.95 | 0.95 | 0.95 |
+| libjpeg-turbo 4:4:4 | 1.21 | 1.21 | 1.18 | 1.14 | 1.06 |
 
 | Butteraugli distance (3-norm) | 2.0 | 1.5 | 1.0 | 0.7 | 0.5 |
 |---|---|---|---|---|---|
-| jpeg-tracer 4:2:0 | 0.98 | 0.98 | 0.96 | 0.98 | 0.96 |
-| libjpeg-turbo 4:2:0 | 1.12 | 1.15 | 1.16 | 1.15 | 1.11 |
-| jpeg-tracer 4:4:4 | 1.00 | 0.99 | 1.00 | 1.01 | 0.98 |
-| libjpeg-turbo 4:4:4 | 1.20 | 1.24 | 1.30 | 1.31 | 1.28 |
+| jpeg-tracer 4:2:0 | 0.94 | 0.94 | 0.94 | 0.93 | 0.93 |
+| libjpeg-turbo 4:2:0 | 1.15 | 1.15 | 1.16 | 1.17 | 1.13 |
+| jpeg-tracer 4:4:4 | 0.93 | 0.95 | 0.97 | 0.99 | 0.99 |
+| libjpeg-turbo 4:4:4 | 1.22 | 1.26 | 1.31 | 1.32 | 1.31 |
 
-It depends on the photo. On another set of 12 whole photos, with more strong
-colors and blurred backgrounds, the files are 0 to 5 % smaller than those of
-Jpegli in SSIMULACRA 2, but up to 7 % larger in Butteraugli.
+With 4:2:0 not every photo can reach the best scores: 30 reach 90 in
+SSIMULACRA 2, and 39 reach 0.5 in Butteraugli. The other numbers are averages
+over at least 50 photos.
+
+Results differ from photo to photo. Averaged over the five scores, each of the
+60 photos gets a smaller file than with Jpegli in SSIMULACRA 2. In Butteraugli
+four get a larger one at 4:4:4, the worst by 6 %, and one at 4:2:0.
+
 `tools/compare_encoders.py` repeats the measurement on your own images.
 
 ## How exact the decoder is

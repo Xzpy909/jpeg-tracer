@@ -117,6 +117,25 @@ fn extreme_pixels() {
     }
 }
 
+/// Progressive files send most of luma in one, two or three passes.
+#[test]
+fn every_number_of_passes_reads_back() {
+    let pixels = picture(200, 120, PixelFormat::Rgb8);
+    let mut seen = Vec::new();
+    for quality in [80, 85, 90, 93, 96] {
+        let encoder = Encoder::new(200, 120, PixelFormat::Rgb8).quality(quality);
+        let jpeg = encoder.encode(&pixels).unwrap();
+        let baseline = encoder.progressive(false).encode(&pixels).unwrap();
+        assert!(read(&jpeg).data == read(&baseline).data);
+        // Scans of the first component alone that start at coefficient 3.
+        let is_pass = |w: &&[u8]| w[..6] == [0xFF, 0xDA, 0, 8, 1, 1] && w[7] == 3;
+        seen.push(jpeg.windows(8).filter(is_pass).count());
+    }
+    seen.sort_unstable();
+    seen.dedup();
+    assert_eq!(seen, [1, 2, 3]);
+}
+
 /// Many blocks without detail make the longest runs of a progressive file.
 #[test]
 fn large_flat_image() {
@@ -126,8 +145,8 @@ fn large_flat_image() {
     pixels[last] = 255;
     let encoder = Encoder::new(width as u32, height as u32, PixelFormat::Gray8);
     let jpeg = encoder.quality(100).encode(&pixels).unwrap();
-    // Two bits per block for DC, and next to nothing for AC.
-    assert!(jpeg.len() < width * height / 64 / 4 + 1000);
+    // One bit per block for DC, and next to nothing for AC.
+    assert!(jpeg.len() < width * height / 64 / 8 + 500);
     assert!(error(&read(&jpeg).data, &pixels) < 0.01);
 }
 
