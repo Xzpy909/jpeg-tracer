@@ -7,28 +7,57 @@
 //! nearest sample. In floating point all ratios are interpolated.
 
 use crate::frame::{Component, Frame};
+use std::ops::Range;
 
-/// One decoded component.
-pub struct Plane<'a, S> {
-    pub samples: &'a [S],
-    /// Samples from one row to the next.
-    pub stride: usize,
-    /// Size without the padding to whole blocks.
-    pub width: usize,
-    pub height: usize,
-    /// Sampling factors of this component.
-    pub h: usize,
-    pub v: usize,
-    /// Largest sampling factors in the image.
-    pub h_max: usize,
-    pub v_max: usize,
+/// Rows of samples that a [`Plane`] keeps from the row of MCUs before.
+const KEPT_ROWS: usize = 2;
+
+/// How many rows at the end of a row of MCUs have to wait for the next one,
+/// because they are interpolated with its samples. For this many rows,
+/// `KEPT_ROWS` rows of samples are enough at every ratio.
+fn waiting_rows(frame: &Frame) -> usize {
+    frame.v_max / 2
 }
 
-impl<'a, S> Plane<'a, S> {
-    pub fn new(frame: &Frame, component: &Component, samples: &'a [S]) -> Self {
+/// The rows of the image that can be made once the samples of row `mcu_y` of
+/// the MCUs are there, and not before.
+pub fn ready_rows(frame: &Frame, mcu_y: usize) -> Range<usize> {
+    let end_of = |mcu_rows: usize| {
+        if mcu_rows == frame.mcus_y {
+            frame.height
+        } else {
+            (mcu_rows * 8 * frame.v_max).saturating_sub(waiting_rows(frame))
+        }
+    };
+    end_of(mcu_y)..end_of(mcu_y + 1)
+}
+
+/// The part of a decoded component around one row of MCUs.
+pub struct Plane<S> {
+    /// `KEPT_ROWS` rows, then those of the current row of MCUs.
+    samples: Vec<S>,
+    /// Row of the component after the kept ones.
+    first: usize,
+    /// Samples from one row to the next.
+    stride: usize,
+    /// Size without the padding to whole blocks.
+    width: usize,
+    height: usize,
+    /// Sampling factors of this component.
+    h: usize,
+    v: usize,
+    /// Largest sampling factors in the image.
+    h_max: usize,
+    v_max: usize,
+}
+
+impl<S: Copy> Plane<S> {
+    fn new(frame: &Frame, component: &Component, fill: S) -> Self {
+        let stride = component.blocks_x * 8;
         Plane {
-            samples,
-            stride: component.blocks_x * 8,
+            samples: vec![fill; stride * (KEPT_ROWS + component.v * 8)],
+            first: 0,
+            stride,
             width: component.width,
             height: component.height,
             h: component.h,
@@ -38,15 +67,35 @@ impl<'a, S> Plane<'a, S> {
         }
     }
 
-    fn row(&self, y: usize) -> &'a [S] {
-        &self.samples[y * self.stride..][..self.width]
+    /// One for each component. Samples that are never written stay `fill`.
+    pub fn for_frame(frame: &Frame, fill: S) -> Vec<Self> {
+        let components = frame.components.iter();
+        components.map(|c| Plane::new(frame, c, fill)).collect()
+    }
+
+    /// Goes on to row `mcu_y` of the MCUs. Returns the space for its samples.
+    pub fn next_rows(&mut self, mcu_y: usize) -> &mut [S] {
+        let kept = KEPT_ROWS * self.stride;
+        let end = self.samples.len();
+        self.samples.copy_within(end - kept.., 0);
+        self.first = mcu_y * self.v * 8;
+        &mut self.samples[kept..]
+    }
+
+    fn row(&self, y: usize) -> &[S] {
+        &self.samples[(y + KEPT_ROWS - self.first) * self.stride..][..self.width]
     }
 }
 
-impl Plane<'_, u8> {
-    /// Writes row `y` of the full-size image to `out`, which is as wide as the
-    /// image. `sums` is scratch space.
-    pub fn upsample_row(&self, y: usize, out: &mut [u8], sums: &mut Vec<u16>) {
+impl Plane<u8> {
+    /// Row `y` of the full-size image. `out` is as wide as the image and may
+    /// be used for it. `sums` is scratch space.
+    pub fn upsample_row<'a>(
+        &'a self,
+        y: usize,
+        out: &'a mut [u8],
+        sums: &mut Vec<u16>,
+    ) -> &'a [u8] {
         let double_h = self.h * 2 == self.h_max && self.width > 2;
         let same_h = self.h == self.h_max;
         let same_v = self.v == self.v_max;
@@ -73,23 +122,24 @@ impl Plane<'_, u8> {
                         .zip(far)
                         .map(|(&n, &f)| u16::from(n) * 3 + u16::from(f)),
                 );
-                double_width(sums, out, 8, 7, 4);
+                double_width::<8, 7, 4>(sums, out);
             }
         } else if same_h {
-            out.copy_from_slice(near);
+            return near;
         } else if double_h && same_v {
             sums.clear();
             sums.extend(near.iter().map(|&n| u16::from(n)));
-            double_width(sums, out, 1, 2, 2);
+            double_width::<1, 2, 2>(sums, out);
         } else {
             for (x, out) in out.iter_mut().enumerate() {
                 *out = near[x * self.h / self.h_max];
             }
         }
+        out
     }
 }
 
-impl Plane<'_, f32> {
+impl Plane<f32> {
     /// Where each column of an image of this width lies between the samples.
     pub fn columns(&self, width: usize) -> Vec<Between> {
         (0..width)
@@ -97,15 +147,16 @@ impl Plane<'_, f32> {
             .collect()
     }
 
-    /// Writes row `y` of the full-size image to `out`. `columns` comes from
-    /// [`Plane::columns`], `mixed` is scratch space.
-    pub fn interpolate_row(
-        &self,
+    /// Row `y` of the full-size image. `out` is as wide as the image and may
+    /// be used for it. `columns` comes from [`Plane::columns`], `mixed` is
+    /// scratch space.
+    pub fn interpolate_row<'a>(
+        &'a self,
         y: usize,
         columns: &[Between],
-        out: &mut [f32],
-        mixed: &mut Vec<f32>,
-    ) {
+        out: &'a mut [f32],
+        mixed: &'a mut Vec<f32>,
+    ) -> &'a [f32] {
         let (above, below, weight) = between(y, self.v, self.v_max, self.height);
         let mut row = self.row(above);
         if weight > 0.0 {
@@ -118,12 +169,24 @@ impl Plane<'_, f32> {
             row = mixed;
         }
         if self.h == self.h_max {
-            out.copy_from_slice(row);
+            return row;
+        }
+        if self.h * 2 == self.h_max {
+            // The general case below, for the most common ratio.
+            out[0] = row[0];
+            if let Some(last) = out.last_mut() {
+                *last = row[row.len() - 1];
+            }
+            let neighbors = row.iter().zip(&row[1..]);
+            for (out, (&a, &b)) in out[1..].chunks_exact_mut(2).zip(neighbors) {
+                out.copy_from_slice(&[a + (b - a) * 0.25, a + (b - a) * 0.75]);
+            }
         } else {
             for (out, &(left, right, weight)) in out.iter_mut().zip(columns) {
                 *out = row[left] + (row[right] - row[left]) * weight;
             }
         }
+        out
     }
 }
 
@@ -146,17 +209,28 @@ fn between(at: usize, factor: usize, factor_max: usize, count: usize) -> Between
     (first, first + 1, (position % unit) as f32 / unit as f32)
 }
 
-/// Triangle filter to twice the width. Left and right output samples get a
-/// different rounding `bias`, so that errors do not all go one way.
-fn double_width(input: &[u16], out: &mut [u8], left: u16, right: u16, shift: u32) {
+/// Triangle filter to twice the width. `LEFT` and `RIGHT` output samples get a
+/// different rounding, so that errors do not all go one way.
+fn double_width<const LEFT: u16, const RIGHT: u16, const SHIFT: u32>(
+    input: &[u16],
+    out: &mut [u8],
+) {
+    let pair = |before: u16, near: u16, after: u16| {
+        [
+            ((near * 3 + before + LEFT) >> SHIFT) as u8,
+            ((near * 3 + after + RIGHT) >> SHIFT) as u8,
+        ]
+    };
     let last = input.len() - 1;
-    for (x, pair) in out.chunks_mut(2).enumerate() {
-        let near = input[x] * 3;
-        pair[0] = ((near + input[x.saturating_sub(1)] + left) >> shift) as u8;
-        if let Some(second) = pair.get_mut(1) {
-            *second = ((near + input[(x + 1).min(last)] + right) >> shift) as u8;
-        }
+    let (first_pair, rest) = out.split_at_mut(2);
+    first_pair.copy_from_slice(&pair(input[0], input[0], input[1]));
+    let (inner, last_pair) = rest.split_at_mut(2 * (last - 1));
+    let neighbors = input.iter().zip(&input[1..]).zip(&input[2..]);
+    for (out, ((&before, &near), &after)) in inner.chunks_exact_mut(2).zip(neighbors) {
+        out.copy_from_slice(&pair(before, near, after));
     }
+    let pair = pair(input[last - 1], input[last], input[last]);
+    last_pair.copy_from_slice(&pair[..last_pair.len()]);
 }
 
 #[cfg(test)]
@@ -166,7 +240,7 @@ mod tests {
     #[test]
     fn doubles_the_width() {
         let mut out = [0; 7];
-        double_width(&[0, 100, 100, 20], &mut out, 1, 2, 2);
+        double_width::<1, 2, 2>(&[0, 100, 100, 20], &mut out);
         assert_eq!(out, [0, 25, 75, 100, 100, 80, 40]);
     }
 
@@ -187,7 +261,8 @@ mod tests {
     #[test]
     fn repeats_for_uneven_ratios() {
         let plane = Plane {
-            samples: &[1, 2, 3, 4],
+            samples: vec![0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4],
+            first: 0,
             stride: 4,
             width: 4,
             height: 1,
@@ -197,7 +272,7 @@ mod tests {
             v_max: 1,
         };
         let mut out = [0; 6];
-        plane.upsample_row(0, &mut out, &mut Vec::new());
+        let out = plane.upsample_row(0, &mut out, &mut Vec::new());
         assert_eq!(out, [1, 1, 2, 3, 3, 4]);
     }
 }

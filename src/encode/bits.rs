@@ -4,7 +4,8 @@
 /// byte (T.81, B.1.1.5).
 pub struct BitWriter<'a> {
     out: &'a mut Vec<u8>,
-    /// The lowest `count` bits are waiting to be written.
+    /// The lowest `count` bits, 63 at most, are waiting to be written. What is
+    /// above them has no meaning.
     waiting: u64,
     count: u32,
 }
@@ -23,28 +24,52 @@ impl<'a> BitWriter<'a> {
     #[inline]
     pub fn write(&mut self, bits: u32, count: u32) {
         debug_assert!(u64::from(bits) < 1 << count);
-        self.waiting = self.waiting << count | u64::from(bits);
-        self.count += count;
-        while self.count >= 8 {
-            self.count -= 8;
-            let byte = (self.waiting >> self.count) as u8;
-            self.out.push(byte);
-            if byte == 0xFF {
-                self.out.push(0);
-            }
+        let free = 64 - self.count;
+        if count < free {
+            self.waiting = self.waiting << count | u64::from(bits);
+            self.count += count;
+        } else {
+            self.count = count - free;
+            let word = self.waiting << free | u64::from(bits) >> self.count;
+            self.waiting = u64::from(bits);
+            push_word(self.out, word);
         }
     }
 
-    /// Fills the last byte with ones, as T.81, F.1.2.3 asks for.
+    /// Fills the last byte with ones, as T.81, F.1.2.3 asks for. Afterwards
+    /// nothing is waiting.
     pub fn align(&mut self) {
         let missing = (8 - self.count % 8) % 8;
-        self.write((1 << missing) - 1, missing);
+        let waiting = self.waiting << missing | ((1 << missing) - 1);
+        for i in (0..self.count.div_ceil(8)).rev() {
+            push(self.out, (waiting >> (8 * i)) as u8);
+        }
+        self.count = 0;
     }
 
     /// Ends the interval with a restart marker, numbered 0 to 7.
     pub fn restart(&mut self, number: u8) {
         self.align();
         self.out.extend([0xFF, 0xD0 + number]);
+    }
+}
+
+fn push_word(out: &mut Vec<u8>, word: u64) {
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let bytes = word.to_be_bytes();
+    // Looks for FF bytes. Adding 1 to the lower seven bits of a byte carries
+    // over into the highest only if all of them are set.
+    if word & HIGH & (word & !HIGH).wrapping_add(HIGH / 128) == 0 {
+        out.extend_from_slice(&bytes);
+    } else {
+        bytes.into_iter().for_each(|byte| push(out, byte));
+    }
+}
+
+fn push(out: &mut Vec<u8>, byte: u8) {
+    out.push(byte);
+    if byte == 0xFF {
+        out.push(0);
     }
 }
 

@@ -1,16 +1,31 @@
 //! Huffman tables (T.81, Annex C and F.2.2.3).
 
-use super::bits::BitReader;
+use super::bits::{extend, BitReader};
 use crate::error::Error;
 
 /// Codes up to this length are found with one table lookup.
-const LOOKUP_BITS: u32 = 9;
+const LOOKUP_BITS: u32 = 10;
+
+/// An AC symbol with the value after it.
+#[derive(Clone, Copy, Default)]
+pub struct Coefficient {
+    /// Number of bits of both. Zero in the lookup table when the code is
+    /// longer than `LOOKUP_BITS`.
+    length: u8,
+    pub symbol: u8,
+    /// Zero if the value did not fit in the bits looked at, and for symbols
+    /// that have none.
+    pub value: i16,
+}
 
 #[derive(Clone)]
 pub struct HuffmanTable {
     /// Indexed by the next `LOOKUP_BITS` bits: code length in the high byte,
     /// symbol in the low byte. Zero when the code is longer.
     lookup: Vec<u16>,
+    /// The same for a symbol and its value. Empty before
+    /// [`HuffmanTable::prepare_coefficients`].
+    coefficients: Vec<Coefficient>,
     /// For each length: the first 16-bit left-aligned value above all codes of
     /// this length and shorter.
     limit: [u32; 17],
@@ -25,6 +40,7 @@ impl HuffmanTable {
     pub fn new(counts: &[u8; 16], symbols: &[u8]) -> Result<Self, Error> {
         let mut table = HuffmanTable {
             lookup: vec![0; 1 << LOOKUP_BITS],
+            coefficients: Vec::new(),
             limit: [0; 17],
             offset: [0; 17],
             symbols: symbols.to_vec(),
@@ -53,6 +69,49 @@ impl HuffmanTable {
         Ok(table)
     }
 
+    /// Must come before [`HuffmanTable::coefficient`].
+    pub fn prepare_coefficients(&mut self) {
+        if !self.coefficients.is_empty() {
+            return;
+        }
+        let entries = (0u32..).zip(&self.lookup).map(|(bits, &entry)| {
+            let (length, symbol) = (u32::from(entry >> 8), entry as u8);
+            let size = u32::from(symbol & 15);
+            let mut found = Coefficient {
+                length: length as u8,
+                symbol,
+                value: 0,
+            };
+            if length > 0 && size > 0 && length + size <= LOOKUP_BITS {
+                let after = bits >> (LOOKUP_BITS - length - size) & ((1 << size) - 1);
+                found.length += size as u8;
+                found.value = extend(after, size) as i16;
+            }
+            found
+        });
+        self.coefficients = entries.collect();
+    }
+
+    /// Reads one AC symbol and the value after it, which is not zero if the
+    /// size in the symbol is not. An invalid code marks the reader as corrupt
+    /// and counts as symbol 0.
+    #[inline(always)]
+    pub fn coefficient(&self, reader: &mut BitReader) -> Coefficient {
+        reader.prepare();
+        let index = reader.prepared(LOOKUP_BITS) as usize;
+        let mut found = self.coefficients[index];
+        if found.length > 0 {
+            reader.consume(u32::from(found.length));
+        } else {
+            let bits = reader.prepared(16);
+            found.symbol = self.decode_long(reader, bits);
+        }
+        if found.value == 0 {
+            found.value = reader.read_signed(u32::from(found.symbol & 15)) as i16;
+        }
+        found
+    }
+
     /// Reads one symbol. An invalid code marks the reader as corrupt and
     /// counts as symbol 0.
     #[inline]
@@ -66,17 +125,27 @@ impl HuffmanTable {
         self.decode_long(reader, bits)
     }
 
+    #[inline]
     fn decode_long(&self, reader: &mut BitReader, bits: u32) -> u8 {
+        let (length, symbol) = self.find_long(bits);
+        reader.consume(length);
+        if symbol.is_none() {
+            reader.mark_corrupt();
+        }
+        symbol.unwrap_or(0)
+    }
+
+    /// Length and symbol of the code at the start of these 16 bits, which is
+    /// longer than `LOOKUP_BITS`.
+    #[inline(never)]
+    fn find_long(&self, bits: u32) -> (u32, Option<u8>) {
         for len in LOOKUP_BITS + 1..=16 {
             if bits < self.limit[len as usize] {
-                reader.consume(len);
                 let index = (bits >> (16 - len)) as i32 + self.offset[len as usize];
-                return self.symbols[index as usize];
+                return (len, Some(self.symbols[index as usize]));
             }
         }
-        reader.consume(16);
-        reader.mark_corrupt();
-        0
+        (16, None)
     }
 }
 
