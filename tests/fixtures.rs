@@ -1,7 +1,7 @@
 //! Compares decoded pixels with those of libjpeg-turbo. The files come from
 //! `tools/make_fixtures.py`.
 
-use jpeg_tracer::{decode, Decoder, Error, PixelFormat};
+use jpeg_tracer::{decode, Decoder, Error, GainMapMetadata, PixelFormat};
 use std::fs;
 use std::path::PathBuf;
 
@@ -80,6 +80,135 @@ fn metadata() {
     assert_eq!(image.icc_profile.as_deref(), Some(&b"abcd"[..]));
     assert_eq!(image.exif.as_deref(), Some(&b"MM\0*"[..]));
     assert_eq!(image.damage, None);
+}
+
+fn segment(code: u8, content: &[u8]) -> Vec<u8> {
+    let length = (content.len() as u16 + 2).to_be_bytes();
+    [&[0xFF, code], &length[..], content].concat()
+}
+
+fn with_xmp(jpeg: &[u8], xmp: &str) -> Vec<u8> {
+    let content = format!("http://ns.adobe.com/xap/1.0/\0{xmp}");
+    with_segment(jpeg, &segment(0xE1, content.as_bytes()))
+}
+
+/// Puts `extra` after `jpeg` and lists both in an MPF index. The index is wrong
+/// by `error` bytes.
+fn with_mpf(jpeg: &[u8], extra: &[u8], error: u32) -> Vec<u8> {
+    let mut mpf = b"MPF\0II*\0\x08\0\0\0".to_vec();
+    mpf.extend(b"\x01\0\x02\xB0\x07\0\x20\0\0\0\x1A\0\0\0\0\0\0\0");
+    mpf.extend([0; 16]);
+    // The segment starts at byte 2 and the offset counts from 8 bytes in.
+    let offset = (jpeg.len() + 4 + mpf.len() + 16 - 10) as u32 + error;
+    mpf.extend([[0; 4], [0; 4], offset.to_le_bytes(), [0; 4]].concat());
+    [&with_segment(jpeg, &segment(0xE2, &mpf)), extra].concat()
+}
+
+const ULTRA_HDR: &str = "<rdf:Description hdrgm:Version=\"1.0\" hdrgm:GainMapMax=\"2.5\" \
+    hdrgm:GainMapMin=\"-0.5\" hdrgm:HDRCapacityMax=\"3\" hdrgm:OffsetHDR=\"0\"/>";
+
+#[test]
+fn gain_map_ultra_hdr() {
+    let photo = fixture("rgb.jpg");
+    let preview = fixture("tiny.jpg");
+    let map = with_xmp(&fixture("gray.jpg"), ULTRA_HDR);
+    let files = [
+        with_mpf(&photo, &map, 0),
+        // A wrong index, and none.
+        with_mpf(&photo, &map, 1),
+        [&photo[..], &[0; 5], &map].concat(),
+    ];
+    for file in files {
+        // The photo is the same with a map behind it.
+        let image = Decoder::new(&file).strict(true).decode().unwrap();
+        assert_eq!(image.data, fixture("rgb.raw"));
+        let map = Decoder::new(&file).gain_map().unwrap().unwrap();
+        assert_eq!(map.image.data, fixture("gray.raw"));
+        let GainMapMetadata::Iso(iso) = map.metadata else {
+            panic!("{:?}", map.metadata);
+        };
+        assert_eq!((iso.base_headroom, iso.alternate_headroom), (0.0, 3.0));
+        assert_eq!((iso.min, iso.max), ([-0.5; 3], [2.5; 3]));
+        assert_eq!(iso.gamma, [1.0; 3]);
+        assert_eq!(iso.base_offset, [1.0 / 64.0; 3]);
+        assert_eq!(iso.alternate_offset, [0.0; 3]);
+        assert!(iso.use_base_color_space);
+    }
+    for file in [photo.clone(), with_mpf(&photo, &preview, 0)] {
+        assert_eq!(Decoder::new(&file).gain_map(), Ok(None));
+    }
+    // A map that cannot be decoded is an error, not a photo without one.
+    let mut lossless = map.clone();
+    let frame = marker(&lossless, 0xC0);
+    lossless[frame + 1] = 0xC3;
+    assert_eq!(
+        Decoder::new(&with_mpf(&photo, &lossless, 0)).gain_map(),
+        Err(Error::Unsupported("lossless"))
+    );
+}
+
+#[test]
+fn gain_map_with_hdr_photo() {
+    let xmp = ULTRA_HDR.replace("/>", " hdrgm:BaseRenditionIsHDR=\"True\"/>");
+    let map = with_xmp(&fixture("gray.jpg"), &xmp);
+    let file = with_mpf(&fixture("rgb.jpg"), &map, 0);
+    let map = Decoder::new(&file).gain_map().unwrap().unwrap();
+    let GainMapMetadata::Iso(iso) = map.metadata else {
+        panic!("{:?}", map.metadata);
+    };
+    assert_eq!((iso.base_headroom, iso.alternate_headroom), (3.0, 0.0));
+    assert_eq!(iso.base_offset, [0.0; 3]);
+    assert_eq!(iso.alternate_offset, [1.0 / 64.0; 3]);
+}
+
+#[test]
+fn gain_map_iso() {
+    // Three channels, in the color space of the map.
+    let mut content = b"urn:iso:std:iso:ts:21496:-1\0\0\0\0\0\x80".to_vec();
+    let numbers = [0, 6]
+        .into_iter()
+        .chain((0..3).flat_map(|c| [-c, 4 + c, 2, 1, -1]));
+    for number in numbers {
+        content.extend(i32::to_be_bytes(number));
+        content.extend(2u32.to_be_bytes());
+    }
+    // ISO metadata wins over XMP.
+    let map = with_xmp(&fixture("gray.jpg"), ULTRA_HDR);
+    let gain_map = |content: &[u8]| {
+        let map = with_segment(&map, &segment(0xE2, content));
+        let file = with_mpf(&fixture("rgb.jpg"), &map, 0);
+        let map = Decoder::new(&file).gain_map().unwrap().unwrap();
+        match map.metadata {
+            GainMapMetadata::Iso(iso) => iso,
+            other => panic!("{other:?}"),
+        }
+    };
+    let iso = gain_map(&content);
+    assert_eq!((iso.base_headroom, iso.alternate_headroom), (0.0, 3.0));
+    assert_eq!(iso.min, [0.0, -0.5, -1.0]);
+    assert_eq!(iso.max, [2.0, 2.5, 3.0]);
+    assert_eq!(iso.gamma, [1.0; 3]);
+    assert_eq!(iso.base_offset, [0.5; 3]);
+    assert_eq!(iso.alternate_offset, [-0.5; 3]);
+    assert!(!iso.use_base_color_space);
+    // Cut short, it is passed over.
+    let iso = gain_map(&content[..content.len() - 1]);
+    assert_eq!(iso.max, [2.5; 3]);
+}
+
+#[test]
+fn gain_map_apple() {
+    let kind = "<a>urn:com:apple:photo:2020:aux:hdrgainmap</a>";
+    let headroom = "<HDRGainMap:HDRGainMapHeadroom>4.25</HDRGainMap:HDRGainMapHeadroom>";
+    for (xmp, headroom) in [
+        (kind.to_string(), None),
+        (format!("{kind}{headroom}"), Some(4.25)),
+    ] {
+        let map = with_xmp(&fixture("gray.jpg"), &xmp);
+        let file = with_mpf(&fixture("rgb.jpg"), &map, 0);
+        let map = Decoder::new(&file).gain_map().unwrap().unwrap();
+        assert_eq!(map.metadata, GainMapMetadata::Apple { headroom });
+    }
 }
 
 #[test]
@@ -163,9 +292,13 @@ fn damaged_files_never_panic() {
             let pixels = image.width as usize * image.height as usize;
             assert_eq!(image.data.len(), pixels * image.format.bytes_per_pixel());
         }
+        let _ = Decoder::new(jpeg).max_pixels(1 << 16).gain_map();
     };
-    for name in all_fixtures() {
-        let jpeg = fixture(&format!("{name}.jpg"));
+    let map = with_xmp(&fixture("tiny.jpg"), ULTRA_HDR);
+    let with_map = with_mpf(&fixture("tiny.jpg"), &map, 0);
+    let fixtures = all_fixtures().into_iter();
+    let fixtures = fixtures.map(|name| fixture(&format!("{name}.jpg")));
+    for jpeg in fixtures.chain([with_map]) {
         for length in (0..jpeg.len()).step_by(7) {
             check(&jpeg[..length]);
         }
