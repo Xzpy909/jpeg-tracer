@@ -143,7 +143,7 @@ of 9 to 56 megapixels, with quality 85 and 4:2:0.
 
 The other two choose instructions for the processor they run on. jpeg-tracer
 leaves that to the compiler, because it would take unsafe code. Compiled for
-newer processors (`-C target-cpu=x86-64-v3`), it decodes about 10 % faster.
+newer processors (`-C target-cpu=x86-64-v3`), it decodes about 15 % faster.
 
 Decoding the usual kind of baseline file takes little more memory than the
 pixels. Progressive files take two to three times as much, with every decoder.

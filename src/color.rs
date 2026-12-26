@@ -149,6 +149,26 @@ fn batch_to_rgb(y: &[u8; BATCH], cb: &[u8; BATCH], cr: &[u8; BATCH]) -> [u32; BA
     out
 }
 
+/// Converts whole batches.
+#[inline(never)]
+fn ycc_row_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    let samples = y.chunks_exact(BATCH).zip(cb.chunks_exact(BATCH));
+    let samples = samples.zip(cr.chunks_exact(BATCH));
+    for (out, ((y, cb), cr)) in out.chunks_exact_mut(3 * BATCH).zip(samples) {
+        let mut pixels = [0; BATCH];
+        for i in 0..BATCH {
+            let [r, g, b] = ycc_to_rgb(y[i], cb[i], cr[i]);
+            pixels[i] = u32::from(r) | u32::from(g) << 8 | u32::from(b) << 16;
+        }
+        // Four pixels at once fill twelve bytes.
+        for (out, p) in out.chunks_exact_mut(12).zip(pixels.chunks_exact(4)) {
+            let low = u64::from(p[0]) | u64::from(p[1]) << 24 | u64::from(p[2]) << 48;
+            out[..8].copy_from_slice(&low.to_le_bytes());
+            out[8..].copy_from_slice(&(p[2] >> 16 | p[3] << 8).to_le_bytes());
+        }
+    }
+}
+
 /// Combines one row of each component into interleaved pixels.
 pub fn convert_row(model: ColorModel, rows: &[&[u8]], out: &mut [u8]) {
     let rgb = |start: usize| {
@@ -160,14 +180,17 @@ pub fn convert_row(model: ColorModel, rows: &[&[u8]], out: &mut [u8]) {
     };
     match model {
         ColorModel::Gray => out.copy_from_slice(rows[0]),
-        ColorModel::YCbCr => in_batches::<u8, { 3 * BATCH }>(out, |start, out| {
-            // Four pixels at once fill twelve bytes.
-            for (out, p) in out.chunks_exact_mut(12).zip(rgb(start).chunks_exact(4)) {
-                let low = u64::from(p[0]) | u64::from(p[1]) << 24 | u64::from(p[2]) << 48;
-                out[..8].copy_from_slice(&low.to_le_bytes());
-                out[8..].copy_from_slice(&(p[2] >> 16 | p[3] << 8).to_le_bytes());
+        ColorModel::YCbCr => {
+            let whole = out.len() / (3 * BATCH) * BATCH;
+            let (out, last) = out.split_at_mut(3 * whole);
+            ycc_row_to_rgb(rows[0], rows[1], rows[2], out);
+            if !last.is_empty() {
+                let mut buffer = [0; 3 * BATCH];
+                let [y, cb, cr] = [0, 1, 2].map(|i| batch(rows[i], whole, 0));
+                ycc_row_to_rgb(&y, &cb, &cr, &mut buffer);
+                last.copy_from_slice(&buffer[..last.len()]);
             }
-        }),
+        }
         ColorModel::Ycck => in_batches::<u8, { 4 * BATCH }>(out, |start, out| {
             let pixels = rgb(start).into_iter().zip(batch(rows[3], start, 0));
             for (out, (rgb, k)) in out.chunks_exact_mut(4).zip(pixels) {
