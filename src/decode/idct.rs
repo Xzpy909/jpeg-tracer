@@ -7,7 +7,7 @@
 //! same precision, which is what makes the pixels comparable exactly.
 
 use crate::lanes::{transpose_f32, transpose_i16};
-use crate::tables::{C1, C2, C3, C5, C6, C7};
+use crate::tables::{C1, C2, C3, C5, C6, C7, ZIGZAG};
 
 const FRACTION_BITS: u32 = 13;
 const PASS1_BITS: u32 = 2;
@@ -36,20 +36,45 @@ pub fn idct_block(
         }
         return;
     }
-    idct_full(coefs, quant, out, stride);
+    if nonzero & !LOW == 0 {
+        idct_full::<true>(coefs, quant, out, stride);
+    } else {
+        idct_full::<false>(coefs, quant, out, stride);
+    }
 }
 
-fn idct_full(coefs: &[i16; 64], quant: &[u16; 64], out: &mut [u8], stride: usize) {
+/// The four lowest frequencies in both directions, as in `nonzero`.
+const LOW: u64 = {
+    let mut low = 0;
+    let mut k = 0;
+    while k < 64 {
+        if ZIGZAG[k] < 32 && ZIGZAG[k] % 8 < 4 {
+            low |= 1 << k;
+        }
+        k += 1;
+    }
+    low
+};
+
+/// With `SMALL`, all coefficients that are not in `LOW` have to be zero. Most
+/// blocks are like that, and it saves half of the multiplications.
+#[inline(never)]
+fn idct_full<const SMALL: bool>(
+    coefs: &[i16; 64],
+    quant: &[u16; 64],
+    out: &mut [u8],
+    stride: usize,
+) {
     let mut rows = [[0; 8]; 8];
     let dequantized = rows.as_flattened_mut().iter_mut();
     for (value, (&coef, &step)) in dequantized.zip(coefs.iter().zip(quant)) {
         *value = dequantize(coef, step);
     }
     let mut half = [[0; 8]; 8];
-    idct_1d::<{ FRACTION_BITS - PASS1_BITS }, PASS1_LIMIT>(&rows, &mut half);
+    idct_1d::<SMALL, { FRACTION_BITS - PASS1_BITS }, PASS1_LIMIT>(&rows, &mut half);
     transpose_i16(&half, &mut rows);
     // The transform is scaled up by 8 over both passes.
-    idct_1d::<{ FRACTION_BITS + PASS1_BITS + 3 }, { i16::MAX }>(&rows, &mut half);
+    idct_1d::<SMALL, { FRACTION_BITS + PASS1_BITS + 3 }, { i16::MAX }>(&rows, &mut half);
     transpose_i16(&half, &mut rows);
     let mut samples = [0; 64];
     for (sample, value) in samples.iter_mut().zip(rows.as_flattened()) {
@@ -80,7 +105,10 @@ fn saturate(value: i32) -> i16 {
 /// bits, for which processors have fast instructions. The limits of the input
 /// see to it that the sums do.
 #[inline(always)]
-fn idct_1d<const SHIFT: u32, const LIMIT: i16>(s: &[[i16; 8]; 8], out: &mut [[i16; 8]; 8]) {
+fn idct_1d<const SMALL: bool, const SHIFT: u32, const LIMIT: i16>(
+    s: &[[i16; 8]; 8],
+    out: &mut [[i16; 8]; 8],
+) {
     // Sum of two products.
     let rotate = |a: i16, fa: i16, b: i16, fb: i16| {
         i32::from(a) * i32::from(fa) + i32::from(b) * i32::from(fb)
@@ -90,7 +118,11 @@ fn idct_1d<const SHIFT: u32, const LIMIT: i16>(s: &[[i16; 8]; 8], out: &mut [[i1
     // One loop with everything in it is what the compiler vectorizes best.
     for x in 0..8 {
         let [s0, s1, s2, s3] = [s[0][x], s[1][x], s[2][x], s[3][x]];
-        let [s4, s5, s6, s7] = [s[4][x], s[5][x], s[6][x], s[7][x]];
+        let [s4, s5, s6, s7] = if SMALL {
+            [0; 4]
+        } else {
+            [s[4][x], s[5][x], s[6][x], s[7][x]]
+        };
 
         // Even half. The published factors are 4433 = 0.541196100,
         // 6270 = 0.765366865 and 15137 = 1.847759065.

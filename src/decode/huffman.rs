@@ -11,7 +11,7 @@ const LOOKUP_BITS: u32 = 10;
 pub struct Coefficient {
     /// Number of bits of both. Zero in the lookup table when the code is
     /// longer than `LOOKUP_BITS`.
-    length: u8,
+    pub length: u8,
     pub symbol: u8,
     /// Zero if the value did not fit in the bits looked at, and for symbols
     /// that have none.
@@ -23,9 +23,9 @@ pub struct HuffmanTable {
     /// Indexed by the next `LOOKUP_BITS` bits: code length in the high byte,
     /// symbol in the low byte. Zero when the code is longer.
     lookup: Vec<u16>,
-    /// The same for a symbol and its value. Empty before
+    /// The same for a symbol and its value. All zero before
     /// [`HuffmanTable::prepare_coefficients`].
-    coefficients: Vec<Coefficient>,
+    coefficients: Box<[Coefficient; 1 << LOOKUP_BITS]>,
     /// For each length: the first 16-bit left-aligned value above all codes of
     /// this length and shorter.
     limit: [u32; 17],
@@ -40,7 +40,7 @@ impl HuffmanTable {
     pub fn new(counts: &[u8; 16], symbols: &[u8]) -> Result<Self, Error> {
         let mut table = HuffmanTable {
             lookup: vec![0; 1 << LOOKUP_BITS],
-            coefficients: Vec::new(),
+            coefficients: Box::new([Coefficient::default(); 1 << LOOKUP_BITS]),
             limit: [0; 17],
             offset: [0; 17],
             symbols: symbols.to_vec(),
@@ -71,13 +71,11 @@ impl HuffmanTable {
 
     /// Must come before [`HuffmanTable::coefficient`].
     pub fn prepare_coefficients(&mut self) {
-        if !self.coefficients.is_empty() {
-            return;
-        }
-        let entries = (0u32..).zip(&self.lookup).map(|(bits, &entry)| {
+        let entries = self.coefficients.iter_mut().zip(&self.lookup);
+        for (bits, (found, &entry)) in (0u32..).zip(entries) {
             let (length, symbol) = (u32::from(entry >> 8), entry as u8);
             let size = u32::from(symbol & 15);
-            let mut found = Coefficient {
+            *found = Coefficient {
                 length: length as u8,
                 symbol,
                 value: 0,
@@ -87,9 +85,15 @@ impl HuffmanTable {
                 found.length += size as u8;
                 found.value = extend(after, size) as i16;
             }
-            found
-        });
-        self.coefficients = entries.collect();
+        }
+    }
+
+    /// What [`HuffmanTable::coefficient`] is going to read, if it is a value
+    /// that is short enough to look up. Otherwise the value is zero.
+    #[inline(always)]
+    pub fn short_coefficient(&self, reader: &mut BitReader) -> Coefficient {
+        reader.prepare();
+        self.coefficients[reader.prepared(LOOKUP_BITS) as usize]
     }
 
     /// Reads one AC symbol and the value after it, which is not zero if the

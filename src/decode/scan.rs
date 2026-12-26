@@ -283,25 +283,33 @@ fn decode_dc(reader: &mut BitReader, coder: &mut Coder) -> i32 {
 
 #[inline(always)]
 fn decode_ac(reader: &mut BitReader, table: &HuffmanTable, block: &mut Block) {
+    // A local copy can stay in a register. The values here are never zero.
+    let mut nonzero = *block.nonzero;
     let mut k = 1;
     while k < 64 {
-        let found = table.coefficient(reader);
-        let (run, size) = (usize::from(found.symbol >> 4), found.symbol & 15);
-        if size == 0 {
-            if run != 15 {
-                return;
+        let mut found = table.short_coefficient(reader);
+        if found.value != 0 {
+            reader.consume(u32::from(found.length));
+        } else {
+            found = table.coefficient(reader);
+            if found.symbol & 15 == 0 {
+                if found.symbol >> 4 != 15 {
+                    break;
+                }
+                k += 16;
+                continue;
             }
-            k += 16;
-            continue;
         }
-        k += run;
+        k += usize::from(found.symbol >> 4);
         if k > 63 {
             reader.mark_corrupt();
-            return;
+            break;
         }
-        block.set(k, found.value);
+        block.coefs[usize::from(ZIGZAG[k] & 63)] = found.value;
+        nonzero |= 1 << k;
         k += 1;
     }
+    *block.nonzero = nonzero;
 }
 
 /// First scan of a band of AC coefficients (T.81, G.1.2.2).
