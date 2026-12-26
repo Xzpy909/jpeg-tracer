@@ -7,7 +7,9 @@
 
 # jpeg-tracer
 
-A JPEG codec in Rust with no dependencies and no unsafe code.
+A JPEG codec in Rust with no dependencies and almost no unsafe code: three calls, all in
+[`src/avx2.rs`](src/avx2.rs), which use faster instructions where the processor
+has them. It needs Rust 1.87 or newer.
 
 ```rust
 let bytes = std::fs::read("photo.jpg")?;
@@ -135,15 +137,15 @@ of 9 to 56 megapixels, with quality 85 and 4:2:0.
 
 | | jpeg-tracer | libjpeg-turbo 2.1.5 | Jpegli |
 |---|---|---|---|
-| Decode baseline | 5.1 | 3.2 | 7.5 |
-| Decode progressive | 9.6 | 8.9 | 13.7 |
-| Decode baseline, 8 bits, high precision | 10.0 | | |
+| Decode baseline | 3.4 | 3.0 | 7.2 |
+| Decode progressive | 7.2 | 8.1 | 12.8 |
+| Decode baseline, 8 bits, high precision | 9.0 | | |
 | Encode progressive | 16.0 | 14.9 | 13.4 |
 | Encode baseline | 11.9 | 6.4 | 7.4 |
 
-The other two choose instructions for the processor they run on. jpeg-tracer
-leaves that to the compiler, because it would take unsafe code. Compiled for
-newer processors (`-C target-cpu=x86-64-v3`), it decodes about 15 % faster.
+All three choose instructions for the processor they run on. jpeg-tracer does it
+only for the slowest steps of normal decoding, on x86-64 processors with AVX2.
+Without AVX2, a baseline file takes 4.6 and a progressive one 8.5.
 
 Decoding the usual kind of baseline file takes little more memory than the
 pixels. Progressive files take two to three times as much, with every decoder.

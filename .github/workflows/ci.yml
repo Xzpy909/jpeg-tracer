@@ -22,5 +22,5 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - run: rustup toolchain install 1.80 --profile minimal
-      - run: cargo +1.80 test
+      - run: rustup toolchain install 1.87 --profile minimal
+      - run: cargo +1.87 test
