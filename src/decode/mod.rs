@@ -4,7 +4,7 @@
 mod bits;
 mod gain_map;
 mod huffman;
-mod idct;
+pub(crate) mod idct;
 mod precise;
 mod render;
 mod scan;

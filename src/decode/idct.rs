@@ -9,13 +9,13 @@
 use crate::lanes::{transpose_f32, transpose_i16};
 use crate::tables::{C1, C2, C3, C5, C6, C7, ZIGZAG};
 
-const FRACTION_BITS: u32 = 13;
-const PASS1_BITS: u32 = 2;
+pub const FRACTION_BITS: u32 = 13;
+pub const PASS1_BITS: u32 = 2;
 
 /// Far above what 8-bit samples produce (about 1024), low enough that damaged
 /// data cannot overflow the sums below.
-const COEF_LIMIT: i16 = 8191;
-const PASS1_LIMIT: i16 = 16383;
+pub const COEF_LIMIT: i16 = 8191;
+pub const PASS1_LIMIT: i16 = 16383;
 
 /// Turns one block of coefficients in natural order into 8x8 samples, written
 /// to `out` with `stride` bytes between rows. `nonzero` is as in
@@ -34,6 +34,10 @@ pub fn idct_block(
         for row in out.chunks_mut(stride).take(8) {
             row[..8].fill(sample);
         }
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx2::idct(coefs, quant, out, stride) {
         return;
     }
     if nonzero & !LOW == 0 {
@@ -259,6 +263,41 @@ mod tests {
                 }
             });
             idct_block(&coefs, u64::MAX, &[u16::MAX; 64], &mut [0; 64], 8);
+        }
+    }
+
+    /// Other processors have nothing to compare.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_gives_the_same_samples() {
+        let mut state = 0x2545_F491u32;
+        let mut random = || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            state
+        };
+        for round in 0..20_000 {
+            // From ordinary blocks to what only damaged files have.
+            let bits = round % 17;
+            let mut value = |bits: u32| ((random() >> 16) as i32 - 32768) >> (16 - bits.min(16));
+            let mut coefs = [0; 64];
+            for _ in 0..=round % 64 {
+                let at = (value(6) + 32) as usize;
+                coefs[at] = value(bits) as i16;
+            }
+            let quant = std::array::from_fn(|_| (value(bits) as u16).max(1));
+            let (mut fast, mut plain) = ([0; 80], [0; 80]);
+            if !crate::avx2::idct(&coefs, &quant, &mut fast, 10) {
+                return;
+            }
+            idct_full::<false>(&coefs, &quant, &mut plain, 10);
+            assert_eq!(fast, plain, "{coefs:?} {quant:?}");
+            let small = (0..64).all(|k| LOW >> k & 1 == 1 || coefs[usize::from(ZIGZAG[k])] == 0);
+            if small {
+                idct_full::<true>(&coefs, &quant, &mut plain, 10);
+                assert_eq!(fast, plain, "{coefs:?} {quant:?}");
+            }
         }
     }
 }

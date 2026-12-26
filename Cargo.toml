@@ -2,8 +2,8 @@
 name = "jpeg-tracer"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.80"
-description = "A JPEG codec in safe Rust with no dependencies"
+rust-version = "1.87"
+description = "A JPEG codec with no dependencies"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/Xzpy909/jpeg-tracer"
 keywords = ["jpeg", "codec", "image"]
@@ -13,5 +13,6 @@ exclude = ["/.github", "/tests", "/tools"]
 [dependencies]
 
 [lints.rust]
-unsafe_code = "forbid"
+# Only src/avx2.rs has an exception.
+unsafe_code = "deny"
 missing_docs = "warn"

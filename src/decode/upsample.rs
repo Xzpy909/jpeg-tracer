@@ -104,14 +104,14 @@ impl Plane<u8> {
 
         let near = self.row((y * self.v / self.v_max).min(self.height - 1));
         if double_v {
-            let far = if y % 2 == 0 {
+            let far = if y.is_multiple_of(2) {
                 (y / 2).saturating_sub(1)
             } else {
                 (y / 2 + 1).min(self.height - 1)
             };
             let far = self.row(far);
             if same_h {
-                let bias = if y % 2 == 0 { 1 } else { 2 };
+                let bias = if y.is_multiple_of(2) { 1 } else { 2 };
                 for ((out, &n), &f) in out.iter_mut().zip(near).zip(far) {
                     *out = ((u16::from(n) * 3 + u16::from(f) + bias) >> 2) as u8;
                 }
@@ -215,22 +215,43 @@ fn double_width<const LEFT: u16, const RIGHT: u16, const SHIFT: u32>(
     input: &[u16],
     out: &mut [u8],
 ) {
-    let pair = |before: u16, near: u16, after: u16| {
-        [
-            ((near * 3 + before + LEFT) >> SHIFT) as u8,
-            ((near * 3 + after + RIGHT) >> SHIFT) as u8,
-        ]
-    };
+    let pair = pair::<LEFT, RIGHT, SHIFT>;
     let last = input.len() - 1;
     let (first_pair, rest) = out.split_at_mut(2);
     first_pair.copy_from_slice(&pair(input[0], input[0], input[1]));
     let (inner, last_pair) = rest.split_at_mut(2 * (last - 1));
-    let neighbors = input.iter().zip(&input[1..]).zip(&input[2..]);
-    for (out, ((&before, &near), &after)) in inner.chunks_exact_mut(2).zip(neighbors) {
-        out.copy_from_slice(&pair(before, near, after));
-    }
+    #[cfg(target_arch = "x86_64")]
+    let done = crate::avx2::double_inner::<LEFT, RIGHT, SHIFT>(input, inner);
+    #[cfg(not(target_arch = "x86_64"))]
+    let done = 0;
+    double_inner::<LEFT, RIGHT, SHIFT>(&input[done..], &mut inner[2 * done..]);
     let pair = pair(input[last - 1], input[last], input[last]);
     last_pair.copy_from_slice(&pair[..last_pair.len()]);
+}
+
+/// The part of `double_width` where each sample has two neighbors. `input`
+/// starts with the first left neighbor.
+fn double_inner<const LEFT: u16, const RIGHT: u16, const SHIFT: u32>(
+    input: &[u16],
+    out: &mut [u8],
+) {
+    let neighbors = input.iter().zip(&input[1..]).zip(&input[2..]);
+    for (out, ((&before, &near), &after)) in out.chunks_exact_mut(2).zip(neighbors) {
+        out.copy_from_slice(&pair::<LEFT, RIGHT, SHIFT>(before, near, after));
+    }
+}
+
+/// The two output samples that lie in `near`.
+#[inline(always)]
+fn pair<const LEFT: u16, const RIGHT: u16, const SHIFT: u32>(
+    before: u16,
+    near: u16,
+    after: u16,
+) -> [u8; 2] {
+    [
+        ((near * 3 + before + LEFT) >> SHIFT) as u8,
+        ((near * 3 + after + RIGHT) >> SHIFT) as u8,
+    ]
 }
 
 #[cfg(test)]
@@ -274,5 +295,24 @@ mod tests {
         let mut out = [0; 6];
         let out = plane.upsample_row(0, &mut out, &mut Vec::new());
         assert_eq!(out, [1, 1, 2, 3, 3, 4]);
+    }
+
+    /// Other processors have nothing to compare.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_gives_the_same_samples() {
+        fn check<const LEFT: u16, const RIGHT: u16, const SHIFT: u32>(max: usize) {
+            let input: Vec<u16> = (0..100).map(|i| (i * i * 37 % (max + 1)) as u16).collect();
+            for count in 0..=98 {
+                let (mut fast, mut plain) = (vec![0; 2 * count], vec![0; 2 * count]);
+                let input = &input[..count + 2];
+                let done = crate::avx2::double_inner::<LEFT, RIGHT, SHIFT>(input, &mut fast);
+                double_inner::<LEFT, RIGHT, SHIFT>(input, &mut plain);
+                assert_eq!(fast[..2 * done], plain[..2 * done]);
+                assert!(done == 0 || count - done < 16);
+            }
+        }
+        check::<8, 7, 4>(4 * 255);
+        check::<1, 2, 2>(255);
     }
 }

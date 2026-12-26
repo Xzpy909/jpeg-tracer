@@ -150,8 +150,16 @@ fn batch_to_rgb(y: &[u8; BATCH], cb: &[u8; BATCH], cr: &[u8; BATCH]) -> [u32; BA
 }
 
 /// Converts whole batches.
-#[inline(never)]
 fn ycc_row_to_rgb(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if crate::avx2::ycc_row_to_rgb(y, cb, cr, out) {
+        return;
+    }
+    ycc_row_to_rgb_plain(y, cb, cr, out);
+}
+
+#[inline(never)]
+fn ycc_row_to_rgb_plain(y: &[u8], cb: &[u8], cr: &[u8], out: &mut [u8]) {
     let samples = y.chunks_exact(BATCH).zip(cb.chunks_exact(BATCH));
     let samples = samples.zip(cr.chunks_exact(BATCH));
     for (out, ((y, cb), cr)) in out.chunks_exact_mut(3 * BATCH).zip(samples) {
@@ -241,5 +249,24 @@ mod tests {
         assert_eq!(cmyk_to_rgb([0, 0, 0, 0], 255, true), [0; 3]);
         assert_eq!(cmyk_to_rgb([255, 0, 0, 0], 255, false), [0, 255, 255]);
         assert_eq!(cmyk_to_rgb([65535; 4], 65535, true), [65535; 3]);
+    }
+
+    /// Other processors have nothing to compare.
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn avx2_gives_the_same_colors() {
+        let ramp: Vec<u8> = (0..=255).collect();
+        for luma in 0..=255 {
+            // All pairs of the two color components, for some luma each.
+            for cr in (luma % 5..=255).step_by(5) {
+                let (y, cr) = ([luma as u8; 256], [cr as u8; 256]);
+                let (mut fast, mut plain) = ([0; 768], [0; 768]);
+                if !crate::avx2::ycc_row_to_rgb(&y, &ramp, &cr, &mut fast) {
+                    return;
+                }
+                ycc_row_to_rgb_plain(&y, &ramp, &cr, &mut plain);
+                assert_eq!(fast, plain);
+            }
+        }
     }
 }

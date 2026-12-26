@@ -1,4 +1,4 @@
-//! A JPEG codec in safe Rust with no dependencies, written from ITU-T T.81.
+//! A JPEG codec with no dependencies, written from ITU-T T.81.
 //!
 //! The decoder reads baseline, extended sequential and progressive
 //! Huffman-coded files with 8 bits per sample: grayscale, YCbCr, RGB, CMYK and
@@ -34,6 +34,8 @@
 //! [`Image::damage`] says what went wrong first. [`Decoder::strict`] turns
 //! that into an error instead.
 
+#[cfg(target_arch = "x86_64")]
+mod avx2;
 mod color;
 mod decode;
 mod encode;
