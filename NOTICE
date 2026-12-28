@@ -1,0 +1,24 @@
+jpeg-tracer
+Copyright 2026 xzpy
+https://github.com/Xzpy909/jpeg-tracer
+
+Licensed under either of the Apache License, Version 2.0 (LICENSE-APACHE) or
+the MIT License (LICENSE-MIT), at your option.
+
+jpeg-tracer contains no code copied from other codecs. It was written from
+these sources:
+
+- ITU-T T.81, the JPEG specification, including its typical Huffman tables
+- ITU-T T.871 (JFIF), for the color equations
+- CIPA DC-007 (Multi-Picture Format), for finding gain maps
+- Google's Ultra HDR 1.1 description, Apple's article "Applying Apple HDR
+  effect to your photos", and the layout of ISO 21496-1 metadata as Skia reads
+  it, for gain map settings
+- The factorization of the DCT with 11 multiplications that was published at
+  ICASSP 1989
+- A paper about dequantization bias (doi:10.1109/ITCC.2000.844179), for high
+  precision decoding
+
+The rounding of the inverse DCT and of the chroma interpolation was chosen to
+give the same pixels as libjpeg-turbo. The numbers behind the encoder's
+quantization were found by a search against SSIMULACRA 2 and Butteraugli.

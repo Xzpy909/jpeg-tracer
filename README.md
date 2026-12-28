@@ -174,5 +174,6 @@ and Butteraugli.
 
 ## License
 
-Either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your
-option.
+Copyright 2026 xzpy. Either of [Apache License 2.0](LICENSE-APACHE) or
+[MIT](LICENSE-MIT), at your option. [NOTICE](NOTICE) names the project and its
+sources.
