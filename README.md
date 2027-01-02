@@ -173,6 +173,10 @@ pixels. Progressive files take two to three times as much, with every decoder.
 
 `cargo run --release --example speed -- photo.jpg` measures your own photos.
 
+## Versions
+
+[CHANGELOG.md](CHANGELOG.md) says what has changed, and what the numbers mean.
+
 ## Goal
 
 Quality at least that of [Jpegli](https://github.com/google/jpegli): for
