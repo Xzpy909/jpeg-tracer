@@ -2,53 +2,138 @@
 
 use super::fdct::{fdct_block, SCALE};
 use super::levels::{bit_costs, choose_levels, BitCosts};
-use super::quant::{visibility, Quantizer, Visibility};
+use super::limits::{at_ends, relax};
+use super::quant::{visibility, Content, Quantizer, Visibility};
 use super::scan::huffman_slot;
 use crate::color::{rgb_to_ycc, ColorModel};
 use crate::frame::{Component, Frame};
 use crate::tables::STANDARD_AC;
 
-/// Fills the coefficients of `frame` from interleaved pixels, with one
-/// quantizer for each component. With `invert`, every sample `v` counts as
-/// `255 - v`; YCbCr ignores it.
-///
-/// Works through the image one row of MCUs at a time and never rounds before
-/// quantization.
-pub fn fill_frame(
-    frame: &mut Frame,
-    quantizers: &[Quantizer],
-    pixels: &[u8],
-    model: ColorModel,
-    invert: bool,
-) {
-    let flip = if invert { 255 } else { 0 };
-    let channels = frame.components.len();
-    let width = frame.mcus_x * 8 * frame.h_max;
-    let rows = 8 * frame.v_max;
-    let mut full = vec![vec![0.0; width * rows]; channels];
-    let costs = STANDARD_AC.each_ref().map(bit_costs);
+/// Interleaved pixels, and what they are.
+pub struct Source<'a> {
+    pub pixels: &'a [u8],
+    pub model: ColorModel,
+    /// Whether every sample `v` counts as `255 - v`. YCbCr ignores it.
+    pub invert: bool,
+}
 
-    for mcu_y in 0..frame.mcus_y {
+impl Source<'_> {
+    /// Fills one plane for each component with a row of MCUs, in full
+    /// resolution, centered on zero and not rounded.
+    fn read(&self, frame: &Frame, mcu_y: usize, planes: &mut [Vec<f32>]) {
+        let flip = if self.invert { 255 } else { 0 };
+        let length = frame.width * planes.len();
+        let width = frame.mcus_x * 8 * frame.h_max;
+        let rows = 8 * frame.v_max;
         for row in 0..rows {
             // Below the image its last row goes on.
             let y = (mcu_y * rows + row).min(frame.height - 1);
-            let line = &pixels[y * frame.width * channels..][..frame.width * channels];
-            split_row(model, line, flip, &mut full, row * width..(row + 1) * width);
+            let line = &self.pixels[y * length..][..length];
+            split_row(
+                self.model,
+                line,
+                flip,
+                planes,
+                row * width..(row + 1) * width,
+            );
         }
-        let mut blocks = Vec::new();
+    }
+
+    /// Tells for each block of a row of MCUs, in full resolution, whether any
+    /// of its pixels has a value at an end of the range.
+    fn at_ends(&self, frame: &Frame, mcu_y: usize) -> Vec<bool> {
+        let channels = frame.components.len();
+        let length = frame.width * channels;
+        let (blocks_x, rows) = (frame.mcus_x * frame.h_max, 8 * frame.v_max);
+        let mut at_ends = vec![false; blocks_x * frame.v_max];
+        let lines = self.pixels[mcu_y * rows * length..].chunks_exact(length);
+        for (y, line) in lines.take(rows).enumerate() {
+            let at_ends = &mut at_ends[y / 8 * blocks_x..];
+            for (at_end, values) in at_ends.iter_mut().zip(line.chunks(8 * channels)) {
+                *at_end |= values
+                    .iter()
+                    .fold(false, |any, &v| any | (v.wrapping_add(1) < 2));
+            }
+        }
+        at_ends
+    }
+}
+
+/// Empty planes for a row of MCUs.
+fn planes(frame: &Frame) -> Vec<Vec<f32>> {
+    let samples = frame.mcus_x * frame.h_max * frame.v_max * 64;
+    vec![vec![0.0; samples]; frame.components.len()]
+}
+
+/// Looks at what an image holds: at its brightness if it is YCbCr, otherwise at
+/// each component.
+pub fn contents(frame: &Frame, source: &Source) -> Vec<Content> {
+    let looks = match source.model {
+        ColorModel::YCbCr => 1,
+        _ => frame.components.len(),
+    };
+    let width = frame.mcus_x * 8 * frame.h_max;
+    let mut full = planes(frame);
+    // Blocks, their activity, blocks with detail, and those at an end.
+    let mut sums = vec![[0.0f64; 4]; looks];
+    // In all but small images, every fourth row of MCUs is enough to tell.
+    for mcu_y in (0..frame.mcus_y).step_by((frame.mcus_y / 16).clamp(1, 4)) {
+        source.read(frame, mcu_y, &mut full);
+        for (sums, plane) in sums.iter_mut().zip(&full) {
+            for (block, at_end) in visibility(plane, width).iter().zip(at_ends(plane, width)) {
+                let detailed = block.log_activity > 0.1;
+                sums[0] += 1.0;
+                sums[1] += f64::from(block.log_activity);
+                sums[2] += f64::from(u8::from(detailed));
+                sums[3] += f64::from(u8::from(detailed && at_end));
+            }
+        }
+    }
+    sums.iter()
+        .map(|[blocks, activity, detailed, at_end]| Content {
+            busy: (activity / blocks) as f32,
+            paper: (at_end / detailed.max(1.0)) as f32,
+        })
+        .collect()
+}
+
+/// Fills the coefficients of `frame`, with one quantizer for each component.
+///
+/// Works through the image one row of MCUs at a time and never rounds before
+/// quantization.
+pub fn fill_frame(frame: &mut Frame, quantizers: &[Quantizer], source: &Source) {
+    let model = source.model;
+    let width = frame.mcus_x * 8 * frame.h_max;
+    let mut full = planes(frame);
+    let costs = STANDARD_AC.each_ref().map(bit_costs);
+
+    for mcu_y in 0..frame.mcus_y {
+        source.read(frame, mcu_y, &mut full);
+        // Detail in brightness also hides errors in color.
+        let visible: Vec<Vec<Visibility>> = if model == ColorModel::YCbCr {
+            vec![visibility(&full[0], width)]
+        } else {
+            full.iter().map(|plane| visibility(plane, width)).collect()
+        };
+        let visible: Vec<&[Visibility]> = (0..full.len())
+            .map(|index| &visible[index.min(visible.len() - 1)][..])
+            .collect();
+        let at_ends = source.at_ends(frame, mcu_y);
+        let (planes, color) = match model {
+            // What is at an end in RGB is not in the averages of Cb and Cr.
+            ColorModel::YCbCr if frame.h_max * frame.v_max > 1 => (&mut full[..1], false),
+            _ => (&mut full[..], model == ColorModel::YCbCr),
+        };
+        relax(planes, width, &at_ends, &visible, quantizers, color);
         for (index, component) in frame.components.iter_mut().enumerate() {
             let (across, down) = (frame.h_max / component.h, frame.v_max / component.v);
-            // Detail in brightness also hides errors in color.
-            if model != ColorModel::YCbCr || index == 0 {
-                blocks = visibility(&full[index], width);
-            }
-            let (samples, visible);
+            let (samples, averaged);
             let (samples, visible) = if across * down == 1 {
-                (&full[index], &blocks)
+                (&full[index], visible[index])
             } else {
                 samples = shrink(&full[index], width, across, down);
-                visible = average_blocks(&blocks, width / 8, across, down);
-                (&samples, &visible)
+                averaged = average_blocks(visible[index], width / 8, across, down);
+                (&samples, &averaged[..])
             };
             let row = component.blocks_x;
             for y in 0..component.v {
@@ -82,7 +167,7 @@ fn split_row(
             .zip(&mut cb[range.clone()])
             .zip(&mut cr[range.clone()]);
         for (p, ((y, cb), cr)) in pixels.chunks_exact(3).zip(out) {
-            [*y, *cb, *cr] = rgb_to_ycc([p[0], p[1], p[2]]);
+            [*y, *cb, *cr] = rgb_to_ycc([p[0], p[1], p[2]].map(|v| f32::from(v) - 128.0));
         }
     } else {
         for (i, plane) in planes.iter_mut().enumerate() {
@@ -268,6 +353,55 @@ fn pad_blocks(component: &mut Component, mcu_y: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::decode::idct::idct_block_f32;
+    use crate::encode::{Encoder, Subsampling};
+    use crate::PixelFormat;
+
+    /// Some decoders fail where samples are more than 512 from the middle.
+    #[test]
+    fn samples_stay_close_to_the_range() {
+        // Printed dots, which have pure black and white everywhere.
+        let (width, height) = (256, 64);
+        let dot = |i: usize| {
+            let (x, y) = ((i % width) as f32, (i / width) as f32);
+            let period = 0.5 + x / 400.0;
+            ((x + y) * period).cos() + ((x - y) * period).cos() > 0.0
+        };
+        let pixels: Vec<u8> = (0..width * height)
+            .flat_map(|i| [if dot(i) { 255 } else { 0 }; 3])
+            .collect();
+        let source = Source {
+            pixels: &pixels,
+            model: ColorModel::YCbCr,
+            invert: false,
+        };
+        for quality in [1, 5, 10, 20, 40, 80] {
+            let encoder = Encoder::new(width as u32, height as u32, PixelFormat::Rgb8)
+                .subsampling(Subsampling::Yuv444)
+                .quality(quality);
+            let (mut frame, quantizers) = encoder.frame(&source);
+            fill_frame(&mut frame, &quantizers, &source);
+            let (mut lowest, mut highest) = (0.0f32, 0.0f32);
+            for (component, quantizer) in frame.components.iter().zip(&quantizers) {
+                for coefs in &component.coefs {
+                    let mut block: [[f32; 8]; 8] = std::array::from_fn(|v| {
+                        std::array::from_fn(|u| {
+                            let i = v * 8 + u;
+                            f32::from(coefs[i]) * f32::from(quantizer.table[i])
+                        })
+                    });
+                    idct_block_f32(&mut block);
+                    for &sample in block.as_flattened() {
+                        (lowest, highest) = (lowest.min(sample), highest.max(sample));
+                    }
+                }
+            }
+            assert!(
+                lowest > -480.0 && highest < 480.0,
+                "{quality}: {lowest} to {highest}"
+            );
+        }
+    }
 
     #[test]
     fn shrinking_makes_up_for_interpolation() {

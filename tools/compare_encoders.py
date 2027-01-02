@@ -3,7 +3,7 @@
 Encodes every image of a folder at several settings and finds, by
 interpolation, how large each encoder's file is at the same score. Prints the
 size relative to Jpegli with the same chroma subsampling: 0.90 means 10 %
-smaller. All files are decoded with libjpeg-turbo.
+smaller. All files are decoded with libjpeg-turbo. Gray images stay gray.
 
 Needs Pillow, NumPy, cjpeg from libjpeg-turbo, and a build of Jpegli
 (https://github.com/google/jpegli) with this repository's tools/metrics.cc:
@@ -65,7 +65,7 @@ def measure(path, jpegli):
         temp = pathlib.Path(temp)
         source = temp / "source.ppm"
         with Image.open(path) as image:
-            image.convert("RGB").save(source)
+            image.convert("L" if image.mode == "L" else "RGB").save(source)
         for name, command in encoders(jpegli).items():
             for sampling in SAMPLINGS:
                 sizes, decoded = [], []
@@ -96,7 +96,7 @@ def size_at(curve, column, sign, target):
 def main(folder, jpegli):
     subprocess.run(["cargo", "build", "--release", "--quiet", "--example", "raw2jpeg"],
                    cwd=ROOT, check=True)
-    paths = [p for p in sorted(pathlib.Path(folder).iterdir()) if p.suffix in (".png", ".ppm")]
+    paths = [p for p in sorted(pathlib.Path(folder).iterdir()) if p.suffix in (".png", ".ppm", ".pgm")]
     jpegli = pathlib.Path(jpegli).resolve()
     with concurrent.futures.ThreadPoolExecutor(os.cpu_count()) as pool:
         images = list(pool.map(lambda p: measure(p, jpegli), paths))

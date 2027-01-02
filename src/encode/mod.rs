@@ -5,6 +5,7 @@ mod bits;
 mod fdct;
 mod huffman;
 mod levels;
+mod limits;
 mod plan;
 mod planes;
 mod quant;
@@ -16,6 +17,7 @@ use crate::frame::{Component, Frame};
 use crate::tables::ZIGZAG;
 use crate::PixelFormat;
 use plan::plan;
+use planes::{contents, fill_frame, Source};
 use quant::{strength, Kind, Quantizer};
 
 /// Longest content of a marker segment. Its length field counts itself.
@@ -90,8 +92,9 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    /// Quality from 1 to 100. The numbers mean about the same as those of
-    /// libjpeg. The default is 85.
+    /// Quality from 1 to 100. From 50 to 90, photos look about as good as with
+    /// the same number in libjpeg. Above that, their files grow by about 8 %
+    /// with the first step and 20 % at 99. The default is 85.
     pub fn quality(mut self, quality: u8) -> Self {
         self.quality = quality.clamp(1, 100);
         self
@@ -173,9 +176,13 @@ impl<'a> Encoder<'a> {
             PixelFormat::Rgb8 => ColorModel::YCbCr,
             PixelFormat::Cmyk8 => ColorModel::Cmyk,
         };
-        let (mut frame, quantizers) = self.frame(model);
-        let invert = model == ColorModel::Cmyk && !self.inverted_cmyk;
-        planes::fill_frame(&mut frame, &quantizers, pixels, model, invert);
+        let source = Source {
+            pixels,
+            model,
+            invert: model == ColorModel::Cmyk && !self.inverted_cmyk,
+        };
+        let (mut frame, quantizers) = self.frame(&source);
+        fill_frame(&mut frame, &quantizers, &source);
         write_frame_header(&mut out, &frame);
         let mut restart_interval = 0;
         for scan in plan(&frame, self.restart_rows) {
@@ -215,48 +222,35 @@ impl<'a> Encoder<'a> {
     }
 
     /// The frame with empty coefficients, and what to quantize them with.
-    fn frame(&self, model: ColorModel) -> (Frame, Vec<Quantizer>) {
-        let factors = match model {
+    fn frame(&self, source: &Source) -> (Frame, Vec<Quantizer>) {
+        let (kinds, factors): (&[Kind], _) = match source.model {
             ColorModel::YCbCr => {
                 let default = if self.quality < 90 {
                     Subsampling::Yuv420
                 } else {
                     Subsampling::Yuv444
                 };
-                self.subsampling.unwrap_or(default).factors()
+                let subsampling = self.subsampling.unwrap_or(default);
+                (&[Kind::Luma, Kind::Cb, Kind::Cr], subsampling.factors())
             }
-            _ => (1, 1),
+            _ => (&[Kind::Luma; 4][..self.format.bytes_per_pixel()], (1, 1)),
         };
-        let kinds: &[Kind] = match model {
-            ColorModel::YCbCr => &[Kind::Luma, Kind::Cb, Kind::Cr],
-            _ => &[Kind::Luma; 4][..self.format.bytes_per_pixel()],
+        let component = |(index, &kind): (usize, &Kind)| {
+            let (h, v) = if index == 0 { factors } else { (1, 1) };
+            Component {
+                id: index as u8 + 1,
+                h,
+                v,
+                quant_index: kind as usize,
+                quant: None,
+                width: 0,
+                height: 0,
+                blocks_x: 0,
+                coefs: Vec::new(),
+                nonzero: Vec::new(),
+                larger: Vec::new(),
+            }
         };
-        let strength = strength(self.quality);
-        let quantizers: Vec<Quantizer> = kinds
-            .iter()
-            .map(|&kind| Quantizer::new(kind, strength, factors != (1, 1)))
-            .collect();
-        let components = kinds
-            .iter()
-            .zip(&quantizers)
-            .enumerate()
-            .map(|(index, (&kind, quantizer))| {
-                let (h, v) = if index == 0 { factors } else { (1, 1) };
-                Component {
-                    id: index as u8 + 1,
-                    h,
-                    v,
-                    quant_index: kind as usize,
-                    quant: Some(quantizer.table),
-                    width: 0,
-                    height: 0,
-                    blocks_x: 0,
-                    coefs: Vec::new(),
-                    nonzero: Vec::new(),
-                    larger: Vec::new(),
-                }
-            })
-            .collect();
         let mut frame = Frame {
             progressive: self.progressive,
             width: self.width as usize,
@@ -265,12 +259,21 @@ impl<'a> Encoder<'a> {
             v_max: factors.1,
             mcus_x: 0,
             mcus_y: 0,
-            components,
+            components: kinds.iter().enumerate().map(component).collect(),
         };
         frame.set_sizes();
         frame.allocate(frame.mcus_y);
-        for component in &mut frame.components {
+
+        let subsampled = factors != (1, 1);
+        let strength = strength(self.quality, subsampled);
+        let contents = contents(&frame, source);
+        let mut quantizers = Vec::new();
+        for (i, (component, &kind)) in frame.components.iter_mut().zip(kinds).enumerate() {
+            let content = contents[i.min(contents.len() - 1)];
+            let quantizer = Quantizer::new(kind, strength, subsampled, content);
+            component.quant = Some(quantizer.table);
             component.larger = vec![[0; 2]; component.coefs.len()];
+            quantizers.push(quantizer);
         }
         (frame, quantizers)
     }

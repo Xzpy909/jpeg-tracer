@@ -37,9 +37,10 @@ pub enum Class {
 pub trait Sink {
     /// Whether only the number of bits matters, not what they are.
     const ONLY_COUNTS: bool;
-    fn symbol(&mut self, class: Class, slot: usize, symbol: u8);
-    /// Writes the lowest `count` bits of `bits`, at most 16, whatever is above
-    /// them.
+    /// Writes a symbol and after it the lowest `count` bits of `bits`, at most
+    /// 16, whatever is above them.
+    fn symbol(&mut self, class: Class, slot: usize, symbol: u8, bits: u32, count: u32);
+    /// Writes such bits alone.
     fn bits(&mut self, bits: u32, count: u32);
     fn restart(&mut self, number: u8);
 }
@@ -65,8 +66,9 @@ impl Sink for Counter {
     const ONLY_COUNTS: bool = true;
 
     #[inline]
-    fn symbol(&mut self, class: Class, slot: usize, symbol: u8) {
+    fn symbol(&mut self, class: Class, slot: usize, symbol: u8, _: u32, count: u32) {
         self.symbols[class as usize][slot][usize::from(symbol)] += 1;
+        self.bits += u64::from(count);
     }
     #[inline]
     fn bits(&mut self, _: u32, count: u32) {
@@ -87,10 +89,11 @@ impl Sink for Writer<'_> {
     const ONLY_COUNTS: bool = false;
 
     #[inline]
-    fn symbol(&mut self, class: Class, slot: usize, symbol: u8) {
+    fn symbol(&mut self, class: Class, slot: usize, symbol: u8, bits: u32, count: u32) {
         let table = self.tables[class as usize][slot].as_ref();
         let (code, length) = table.expect("made from the count").code(symbol);
-        self.out.write(code, length);
+        let bits = bits & ((1 << count) - 1);
+        self.out.write(code << count | bits, length + count);
     }
     #[inline]
     fn bits(&mut self, bits: u32, count: u32) {
@@ -123,8 +126,7 @@ impl EndOfBand {
     #[inline(never)]
     fn write(&mut self, slot: usize, sink: &mut impl Sink) {
         let size = self.blocks.ilog2();
-        sink.symbol(Class::Ac, slot, (size << 4) as u8);
-        sink.bits(self.blocks, size);
+        sink.symbol(Class::Ac, slot, (size << 4) as u8, self.blocks, size);
         self.blocks = 0;
         for (bits, count) in self.corrections.drain(..) {
             write_long(bits, count, sink);
@@ -164,38 +166,20 @@ pub fn scan_size(frame: &Frame, scan: &Scan) -> (usize, usize) {
 }
 
 /// Sends a scan to a sink, with a restart after every `restart_interval` MCUs
-/// unless that is 0.
-pub fn code_scan(frame: &Frame, scan: &Scan, restart_interval: usize, sink: &mut impl Sink) {
+/// unless that is 0. A `step` above 1 leaves out rows of MCUs, for an estimate.
+pub fn code_scan(
+    frame: &Frame,
+    scan: &Scan,
+    restart_interval: usize,
+    step: usize,
+    sink: &mut impl Sink,
+) {
     // One copy of the loop for each procedure.
     match (scan.start, scan.end, scan.high) {
-        (0, 0, _) => code_with(frame, scan, restart_interval, sink, |_, _, _, _| {}),
-        (0, _, _) => code_with(
-            frame,
-            scan,
-            restart_interval,
-            sink,
-            |band, slot, _, sink| {
-                code_ac(band, slot, sink);
-            },
-        ),
-        (_, _, 0) => code_with(
-            frame,
-            scan,
-            restart_interval,
-            sink,
-            |band, slot, runs, sink| {
-                code_ac_first(band, slot, runs, sink);
-            },
-        ),
-        _ => code_with(
-            frame,
-            scan,
-            restart_interval,
-            sink,
-            |band, slot, runs, sink| {
-                code_ac_refine(band, slot, runs, sink);
-            },
-        ),
+        (0, 0, _) => code_with(frame, scan, restart_interval, step, sink, |_, _, _, _| {}),
+        (0, _, _) => code_with(frame, scan, restart_interval, step, sink, code_ac),
+        (_, _, 0) => code_with(frame, scan, restart_interval, step, sink, code_ac_first),
+        _ => code_with(frame, scan, restart_interval, step, sink, code_ac_refine),
     }
 }
 
@@ -205,6 +189,7 @@ fn code_with<S: Sink>(
     frame: &Frame,
     scan: &Scan,
     restart_interval: usize,
+    step: usize,
     sink: &mut S,
     code_band: impl Fn(&Band, usize, &mut EndOfBand, &mut S),
 ) {
@@ -215,7 +200,8 @@ fn code_with<S: Sink>(
     // Only scans of one component have such runs.
     let runs_slot = huffman_slot(&frame.components[scan.components[0]]);
 
-    for mcu in 0..mcus_x * mcus_y {
+    let rows = (0..mcus_y).step_by(step);
+    for mcu in rows.flat_map(|y| y * mcus_x..(y + 1) * mcus_x) {
         if restart_interval > 0 && mcu > 0 && mcu % restart_interval == 0 {
             runs.flush(runs_slot, sink);
             sink.restart(((mcu / restart_interval - 1) % 8) as u8);
@@ -265,8 +251,7 @@ fn code_dc(value: i32, prediction: &mut i32, slot: usize, sink: &mut impl Sink) 
     let difference = value - *prediction;
     *prediction = value;
     let size = size_of(difference);
-    sink.symbol(Class::Dc, slot, size as u8);
-    sink.bits(value_bits(difference), size);
+    sink.symbol(Class::Dc, slot, size as u8, value_bits(difference), size);
 }
 
 /// Symbol for sixteen zeros.
@@ -332,7 +317,7 @@ fn positions(mut bits: u64) -> impl Iterator<Item = usize> {
 #[inline(always)]
 fn code_zero_runs(zeros: usize, slot: usize, sink: &mut impl Sink) {
     for _ in 0..zeros / 16 {
-        sink.symbol(Class::Ac, slot, ZERO_RUN);
+        sink.symbol(Class::Ac, slot, ZERO_RUN, 0, 0);
     }
 }
 
@@ -342,19 +327,18 @@ fn code_ac_value(value: i32, zeros: usize, slot: usize, sink: &mut impl Sink) {
     code_zero_runs(zeros, slot, sink);
     let size = size_of(value);
     let symbol = (zeros % 16) << 4 | size as usize;
-    sink.symbol(Class::Ac, slot, symbol as u8);
-    sink.bits(value_bits(value), size);
+    sink.symbol(Class::Ac, slot, symbol as u8, value_bits(value), size);
 }
 
 #[inline(always)]
-fn code_ac(band: &Band, slot: usize, sink: &mut impl Sink) {
+fn code_ac(band: &Band, slot: usize, _: &mut EndOfBand, sink: &mut impl Sink) {
     let mut next = band.start;
     for k in positions(band.nonzero) {
         code_ac_value(band.value(k), k - next, slot, sink);
         next = k + 1;
     }
     if next <= band.end {
-        sink.symbol(Class::Ac, slot, 0);
+        sink.symbol(Class::Ac, slot, 0, 0, 0);
     }
 }
 
@@ -388,8 +372,7 @@ fn code_ac_refine<S: Sink>(band: &Band, slot: usize, runs: &mut EndOfBand, sink:
             let zeros = !band.nonzero & u64::MAX << next & ((1 << k) - 1);
             let zeros = zeros.count_ones() as usize;
             code_zero_runs(zeros, slot, sink);
-            sink.symbol(Class::Ac, slot, ((zeros % 16) << 4 | 1) as u8);
-            sink.bits(0, 1);
+            sink.symbol(Class::Ac, slot, ((zeros % 16) << 4 | 1) as u8, 0, 1);
             next = k + 1;
         }
         // One for each old value, no matter where they go.
@@ -408,7 +391,7 @@ fn code_ac_refine<S: Sink>(band: &Band, slot: usize, runs: &mut EndOfBand, sink:
         next = k + 1;
         // After the last new value no run of zeros has to be written out.
         while zeros > 15 && new >> k != 0 {
-            sink.symbol(Class::Ac, slot, ZERO_RUN);
+            sink.symbol(Class::Ac, slot, ZERO_RUN, 0, 0);
             write_long(corrections, count, sink);
             (corrections, count) = (0, 0);
             zeros -= 16;
@@ -418,8 +401,8 @@ fn code_ac_refine<S: Sink>(band: &Band, slot: usize, runs: &mut EndOfBand, sink:
             corrections = corrections << 1 | u64::from(value.unsigned_abs() & 1);
             count += 1;
         } else {
-            sink.symbol(Class::Ac, slot, (zeros << 4 | 1) as u8);
-            sink.bits(u32::from(value > 0), 1);
+            let sign = u32::from(value > 0);
+            sink.symbol(Class::Ac, slot, (zeros << 4 | 1) as u8, sign, 1);
             write_long(corrections, count, sink);
             (corrections, count) = (0, 0);
             zeros = 0;

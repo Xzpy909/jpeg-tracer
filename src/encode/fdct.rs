@@ -23,7 +23,7 @@ pub fn fdct_block(block: &mut [[f32; 8]; 8]) {
 /// Even coefficients depend only on the sums of samples mirrored at the
 /// center, odd ones only on the differences.
 #[inline(always)]
-fn fdct_1d(samples: &[[f32; 8]; 8], out: &mut [[f32; 8]; 8]) {
+pub fn fdct_1d(samples: &[[f32; 8]; 8], out: &mut [[f32; 8]; 8]) {
     for x in 0..8 {
         let sum = |i: usize| samples[i][x] + samples[7 - i][x];
         let difference = |i: usize| samples[i][x] - samples[7 - i][x];

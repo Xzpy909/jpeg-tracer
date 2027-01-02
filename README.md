@@ -51,11 +51,17 @@ the image size.
   quality 90 and 4:4:4 from there on
 - Restart markers, ICC profile and Exif data
 
-Quality runs from 1 to 100, and the numbers mean about the same as those of
-libjpeg. Colors and the DCT are computed in floating point and rounded only
-once. The quantization tables are made for modern quality measures. Each
+Quality runs from 1 to 100. From 50 to 90, photos look about as good as with
+the same number in libjpeg. Above that, their files grow by about 8 % with the
+first step and 20 % at 99.
+
+Colors and the DCT are computed in floating point and rounded only once. The
+quantization tables are made for modern quality measures. They depend on how
+much detail the image has, and how much of that is lines on white paper. Each
 coefficient is chosen by weighing its error against the bits it takes, and
-busy parts of the image may lose more than smooth ones.
+busy parts of the image may lose more than smooth ones. In white paper, black
+ink and strong colors, decoders cut off everything beyond the range of samples.
+So the encoder chooses values there that take fewer bits.
 
 ## How good its files are
 
@@ -66,25 +72,40 @@ pixels, and the middle 448x448 pixels were encoded.
 
 | SSIMULACRA 2 score | 60 | 70 | 80 | 85 | 90 |
 |---|---|---|---|---|---|
-| jpeg-tracer 4:2:0 | 0.92 | 0.93 | 0.93 | 0.91 | 0.90 |
-| libjpeg-turbo 4:2:0 | 1.18 | 1.15 | 1.12 | 1.10 | 1.10 |
-| jpeg-tracer 4:4:4 | 0.90 | 0.93 | 0.95 | 0.95 | 0.95 |
-| libjpeg-turbo 4:4:4 | 1.21 | 1.21 | 1.18 | 1.14 | 1.06 |
+| jpeg-tracer 4:2:0 | 0.92 | 0.91 | 0.89 | 0.85 | 0.88 |
+| libjpeg-turbo 4:2:0 | 1.12 | 1.08 | 1.03 | 1.00 | 1.01 |
+| jpeg-tracer 4:4:4 | 0.92 | 0.93 | 0.92 | 0.91 | 0.89 |
+| libjpeg-turbo 4:4:4 | 1.10 | 1.08 | 1.05 | 1.04 | 0.99 |
 
 | Butteraugli distance (3-norm) | 2.0 | 1.5 | 1.0 | 0.7 | 0.5 |
 |---|---|---|---|---|---|
-| jpeg-tracer 4:2:0 | 0.94 | 0.94 | 0.94 | 0.93 | 0.93 |
-| libjpeg-turbo 4:2:0 | 1.15 | 1.15 | 1.16 | 1.17 | 1.13 |
-| jpeg-tracer 4:4:4 | 0.93 | 0.95 | 0.97 | 0.99 | 0.99 |
-| libjpeg-turbo 4:4:4 | 1.22 | 1.26 | 1.31 | 1.32 | 1.31 |
+| jpeg-tracer 4:2:0 | 0.93 | 0.95 | 0.95 | 0.95 | 0.94 |
+| libjpeg-turbo 4:2:0 | 1.08 | 1.11 | 1.11 | 1.10 | 1.08 |
+| jpeg-tracer 4:4:4 | 0.94 | 0.96 | 0.98 | 0.98 | 0.98 |
+| libjpeg-turbo 4:4:4 | 1.15 | 1.21 | 1.26 | 1.28 | 1.27 |
 
-With 4:2:0 not every photo can reach the best scores: 30 reach 90 in
-SSIMULACRA 2, and 39 reach 0.5 in Butteraugli. The other numbers are averages
-over at least 50 photos.
+With 4:2:0 not every photo can reach the best scores: 27 reach 90 in
+SSIMULACRA 2, and 49 reach 0.5 in Butteraugli. The other numbers are averages
+over at least 53 photos.
 
 Results differ from photo to photo. Averaged over the five scores, each of the
 60 photos gets a smaller file than with Jpegli in SSIMULACRA 2. In Butteraugli
-four get a larger one at 4:4:4, the worst by 6 %, and one at 4:2:0.
+five get a larger one at 4:4:4, the worst by 4 %, and one at 4:2:0, by 2 %.
+
+The same for 30 color drawings with 4:4:4 and 31 comic pages without color. The
+automatic search for the encoder's settings did not use them, but the results
+were checked on them.
+
+| | SSIMULACRA 2: 70 | 80 | 90 | Butteraugli: 1.5 | 1.0 | 0.5 |
+|---|---|---|---|---|---|---|
+| Drawings, jpeg-tracer | 0.92 | 0.92 | 0.91 | 0.96 | 0.98 | 0.98 |
+| Drawings, libjpeg-turbo | 1.18 | 1.16 | 1.06 | 1.27 | 1.31 | 1.31 |
+| Comic pages, jpeg-tracer | 0.88 | 0.89 | 0.92 | 0.89 | 0.91 | 0.94 |
+| Comic pages, libjpeg-turbo | 1.07 | 1.08 | 1.10 | 1.10 | 1.12 | 1.12 |
+
+Each comic page gets a smaller file than with Jpegli in both measures. Three
+drawings get a larger one in Butteraugli, by at most 1 %. Of the drawings, 28
+reach 90 in SSIMULACRA 2, and 26 reach 0.5 in Butteraugli.
 
 `tools/compare_encoders.py` repeats the measurement on your own images.
 
@@ -131,26 +152,30 @@ the two are close, with a small lead for jpeg-tracer on average and a tie on
 
 ## How fast it is
 
-Milliseconds per megapixel on one thread of a 2.1 GHz server processor, without
+Milliseconds per megapixel on one thread of a 2.3 GHz server processor, without
 reading and writing files. Less is better. These are averages over five photos
 of 9 to 56 megapixels, with quality 85 and 4:2:0.
 
 | | jpeg-tracer | libjpeg-turbo 2.1.5 | Jpegli |
 |---|---|---|---|
-| Decode baseline | 3.4 | 3.0 | 7.2 |
-| Decode progressive | 7.2 | 8.1 | 12.8 |
-| Decode baseline, 8 bits, high precision | 9.0 | | |
-| Encode progressive | 16.0 | 14.9 | 13.4 |
-| Encode baseline | 11.9 | 6.4 | 7.4 |
+| Decode baseline | 3.0 | 3.0 | 5.9 |
+| Decode progressive | 7.0 | 8.1 | 11.2 |
+| Decode baseline, 8 bits, high precision | 8.3 | | |
+| Encode progressive | 14.0 | 13.2 | 12.4 |
+| Encode baseline | 11.5 | 5.8 | 5.7 |
 
 All three choose instructions for the processor they run on. jpeg-tracer does it
 only for the slowest steps of normal decoding, on x86-64 processors with AVX2.
-Without AVX2, a baseline file takes 4.6 and a progressive one 8.5.
+Without AVX2, a baseline file takes 4.3 and a progressive one 8.4.
 
 Decoding the usual kind of baseline file takes little more memory than the
 pixels. Progressive files take two to three times as much, with every decoder.
 
 `cargo run --release --example speed -- photo.jpg` measures your own photos.
+
+## Versions
+
+[CHANGELOG.md](CHANGELOG.md) says what has changed, and what the numbers mean.
 
 ## Goal
 

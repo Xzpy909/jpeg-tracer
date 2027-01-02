@@ -33,12 +33,20 @@ fn ycc_to_rgb(y: u8, cb: u8, cr: u8) -> [u8; 3] {
     [clamp(r), clamp(g), clamp(b)]
 }
 
-/// RGB to YCbCr with all three centered on zero, not rounded.
-#[inline]
-pub fn rgb_to_ycc([r, g, b]: [u8; 3]) -> [f32; 3] {
-    let [r, g, b] = [r, g, b].map(f32::from);
+/// RGB to YCbCr, on the same scale and not rounded. Cb and Cr are zero for
+/// gray.
+#[inline(always)]
+pub fn rgb_to_ycc([r, g, b]: [f32; 3]) -> [f32; 3] {
     let y = 0.299 * r + 0.587 * g + 0.114 * b;
-    [y - 128.0, (b - y) / 1.772, (r - y) / 1.402]
+    [y, (b - y) / 1.772, (r - y) / 1.402]
+}
+
+/// The reverse of [`rgb_to_ycc`].
+#[inline(always)]
+pub fn ycc_to_rgb_f32([y, cb, cr]: [f32; 3]) -> [f32; 3] {
+    let r = y + 1.402 * cr;
+    let b = y + 1.772 * cb;
+    [r, (y - 0.299 * r - 0.114 * b) / 0.587, b]
 }
 
 /// Number of pixels that are converted side by side.
@@ -82,12 +90,10 @@ fn batch<T: Copy>(row: &[T], start: usize, fill: T) -> [T; BATCH] {
 fn batch_to_rgb_f32(y: &[f32; BATCH], cb: &[f32; BATCH], cr: &[f32; BATCH]) -> [[f32; BATCH]; 3] {
     let mut out = [[0.0; BATCH]; 3];
     for i in 0..BATCH {
-        let (y, cb, cr) = (y[i], cb[i] - 128.0, cr[i] - 128.0);
-        let r = y + 1.402 * cr;
-        let b = y + 1.772 * cb;
-        out[0][i] = r;
-        out[1][i] = (y - 0.299 * r - 0.114 * b) / 0.587;
-        out[2][i] = b;
+        let rgb = ycc_to_rgb_f32([y[i], cb[i] - 128.0, cr[i] - 128.0]);
+        for (out, value) in out.iter_mut().zip(rgb) {
+            out[i] = value;
+        }
     }
     out
 }
@@ -233,7 +239,8 @@ mod tests {
     fn colors_survive_a_round_trip() {
         for i in 0..1 << 12 {
             let rgb = [i >> 8, i >> 4 & 15, i & 15].map(|v| (v * 17) as u8);
-            let [y, cb, cr] = rgb_to_ycc(rgb).map(|v| (v + 128.0).round() as u8);
+            let centered = rgb.map(|v| f32::from(v) - 128.0);
+            let [y, cb, cr] = rgb_to_ycc(centered).map(|v| (v + 128.0).round() as u8);
             for (got, want) in ycc_to_rgb(y, cb, cr).into_iter().zip(rgb) {
                 assert!(got.abs_diff(want) <= 2, "{rgb:?}");
             }

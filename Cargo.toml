@@ -10,6 +10,10 @@ keywords = ["jpeg", "codec", "image"]
 categories = ["multimedia::images"]
 exclude = ["/.github", "/tests", "/tools"]
 
+[package.metadata]
+# Each version has a new one, also if only the last number changes.
+codename = "Blue Jay"
+
 [dependencies]
 
 [lints.rust]

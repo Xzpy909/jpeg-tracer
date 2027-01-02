@@ -174,7 +174,7 @@ pub fn idct_block_f32(block: &mut [[f32; 8]; 8]) {
 /// One-dimensional transform of each column, scaled up by `sqrt(8)`. The
 /// reverse of the one in `encode::fdct`.
 #[inline(always)]
-fn idct_1d_f32(s: &[[f32; 8]; 8], out: &mut [[f32; 8]; 8]) {
+pub fn idct_1d_f32(s: &[[f32; 8]; 8], out: &mut [[f32; 8]; 8]) {
     for x in 0..8 {
         let [s0, s1, s2, s3] = [s[0][x], s[1][x], s[2][x], s[3][x]];
         let [s4, s5, s6, s7] = [s[4][x], s[5][x], s[6][x], s[7][x]];
