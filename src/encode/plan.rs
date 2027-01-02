@@ -21,13 +21,15 @@ pub struct PlannedScan {
 }
 
 impl PlannedScan {
-    fn new(frame: &Frame, scan: Scan, restart_rows: u16) -> Self {
+    /// Looks at every `step`th row of MCUs. With less than all of them, the
+    /// result is only good for its size, which is an estimate then.
+    fn new(frame: &Frame, scan: Scan, restart_rows: u16, step: usize) -> Self {
         // As many whole rows as the 16-bit field can hold.
         let row = scan_size(frame, &scan).0;
         let restart_interval = usize::from(restart_rows).min(65535 / row) * row;
 
         let mut counter = Counter::new();
-        code_scan(frame, &scan, restart_interval, &mut counter);
+        code_scan(frame, &scan, restart_interval, step, &mut counter);
         let mut size = counter.bits;
         let tables = counter.symbols.each_ref().map(|slots| {
             slots.each_ref().map(|histogram| {
@@ -63,7 +65,7 @@ impl PlannedScan {
         content.extend([scan.start as u8, scan.end as u8]);
         content.push((scan.high << 4 | scan.low) as u8);
         write_segment(&mut header, 0xDA, &[&content]);
-        size += header.len() as u64 * 8;
+        size = size * step as u64 + header.len() as u64 * 8;
 
         PlannedScan {
             scan,
@@ -85,7 +87,7 @@ impl PlannedScan {
             tables: &self.tables,
             out: BitWriter::new(out),
         };
-        code_scan(frame, &self.scan, self.restart_interval, &mut writer);
+        code_scan(frame, &self.scan, self.restart_interval, 1, &mut writer);
         writer.out.align();
     }
 }
@@ -97,7 +99,7 @@ impl PlannedScan {
 /// smallest: mostly one at low quality and three at high quality. Choosing
 /// among 25 ways to send each component would make photos only 0.3 % smaller.
 pub fn plan(frame: &Frame, restart_rows: u16) -> Vec<PlannedScan> {
-    let scan = |components: &[usize], start, end, high, low| {
+    let plan = |components: &[usize], start, end, high, low, step| {
         let scan = Scan {
             components: components.to_vec(),
             start,
@@ -105,11 +107,12 @@ pub fn plan(frame: &Frame, restart_rows: u16) -> Vec<PlannedScan> {
             high,
             low,
         };
-        PlannedScan::new(frame, scan, restart_rows)
+        PlannedScan::new(frame, scan, restart_rows, step)
     };
+    let scan = |components: &[usize], start, end| plan(components, start, end, 0, 0, 1);
     let all: Vec<usize> = (0..frame.components.len()).collect();
     if !frame.progressive {
-        return vec![scan(&all, 0, 63, 0, 0)];
+        return vec![scan(&all, 0, 63)];
     }
 
     // All colors of CMYK count as luma.
@@ -118,30 +121,26 @@ pub fn plan(frame: &Frame, restart_rows: u16) -> Vec<PlannedScan> {
         .partition(|&&index| frame.components[index].quant_index == 0);
     let mut scans = Vec::new();
     if frame.h_max * frame.v_max == 1 {
-        scans.push(scan(&all, 0, 0, 0, 0));
+        scans.push(scan(&all, 0, 0));
     } else {
         // On its own, luma goes row by row and without padding blocks. Both
         // chroma components stay together, or viewers that show the file while
         // it loads would tint it green in between.
-        scans.push(scan(&luma, 0, 0, 0, 0));
-        scans.push(scan(&chroma, 0, 0, 0, 0));
+        scans.push(scan(&luma, 0, 0));
+        scans.push(scan(&chroma, 0, 0));
     }
     // Progressive scans of AC values have one component each.
-    scans.extend(luma.iter().map(|&index| scan(&[index], 1, 2, 0, 0)));
-    scans.extend(chroma.iter().map(|&index| scan(&[index], 1, 63, 0, 0)));
+    scans.extend(luma.iter().map(|&index| scan(&[index], 1, 2)));
+    scans.extend(chroma.iter().map(|&index| scan(&[index], 1, 63)));
     for &index in &luma {
-        let pass = |high, low| scan(&[index], 3, 63, high, low);
-        let (one, two, three) = (pass(0, 0), pass(0, 1), pass(0, 2));
-        let (middle, last) = (pass(2, 1), pass(1, 0));
-        let two_size = two.size + last.size;
-        let three_size = three.size + middle.size + last.size;
-        if one.size <= two_size.min(three_size) {
-            scans.push(one);
-        } else if two_size <= three_size {
-            scans.extend([two, last]);
-        } else {
-            scans.extend([three, middle, last]);
-        }
+        let pass = |(high, low), step| plan(&[index], 3, 63, high, low, step);
+        // In all but small images, every eighth row is enough to choose.
+        let step = (frame.components[index].height / 8 / 16).clamp(1, 8);
+        let ways: [&[(u32, u32)]; 3] = [&[(0, 0)], &[(0, 1), (1, 0)], &[(0, 2), (2, 1), (1, 0)]];
+        let size_of =
+            |way: &&[(u32, u32)]| way.iter().map(|&bits| pass(bits, step).size).sum::<u64>();
+        let way = ways.into_iter().min_by_key(size_of).expect("three ways");
+        scans.extend(way.iter().map(|&bits| pass(bits, 1)));
     }
     scans
 }
@@ -150,7 +149,8 @@ pub fn plan(frame: &Frame, restart_rows: u16) -> Vec<PlannedScan> {
 mod tests {
     use super::*;
     use crate::color::ColorModel;
-    use crate::encode::{planes, Encoder};
+    use crate::encode::planes::{fill_frame, Source};
+    use crate::encode::Encoder;
     use crate::PixelFormat;
 
     #[test]
@@ -158,8 +158,13 @@ mod tests {
         let pixels: Vec<u8> = (0..100 * 75 * 3).map(|i| (i * i / 64) as u8).collect();
         for progressive in [false, true] {
             let encoder = Encoder::new(100, 75, PixelFormat::Rgb8).progressive(progressive);
-            let (mut frame, quantizers) = encoder.frame(ColorModel::YCbCr);
-            planes::fill_frame(&mut frame, &quantizers, &pixels, ColorModel::YCbCr, false);
+            let source = Source {
+                pixels: &pixels,
+                model: ColorModel::YCbCr,
+                invert: false,
+            };
+            let (mut frame, quantizers) = encoder.frame(&source);
+            fill_frame(&mut frame, &quantizers, &source);
             for scan in plan(&frame, 0) {
                 let mut out = Vec::new();
                 scan.write(&mut out, &frame, &mut 0);

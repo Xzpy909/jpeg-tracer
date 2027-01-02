@@ -80,6 +80,24 @@ fn quality_sets_the_error() {
     }
 }
 
+/// No step of the quality makes files much larger than the one before.
+#[test]
+fn files_grow_evenly() {
+    for format in FORMATS {
+        let pixels = picture(200, 120, format);
+        let encoder = Encoder::new(200, 120, format).subsampling(Subsampling::Yuv444);
+        let sizes: Vec<f64> = (70..=99)
+            .map(|quality| encoder.clone().quality(quality).encode(&pixels))
+            .map(|jpeg| jpeg.unwrap().len() as f64)
+            .collect();
+        for (quality, sizes) in (71..).zip(sizes.windows(2)) {
+            let growth = sizes[1] / sizes[0];
+            assert!(growth >= 1.0, "{format:?} {quality}: {growth}");
+            assert!(growth < 1.3, "{format:?} {quality}: {growth}");
+        }
+    }
+}
+
 #[test]
 fn color_resolution_follows_quality() {
     let pixels = picture(48, 32, PixelFormat::Rgb8);
